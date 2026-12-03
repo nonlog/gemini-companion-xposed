@@ -1,0 +1,9 @@
+id=dev.nonlog.geminicompanion
+name=Gemini Companion
+description=Sidebar Projects, 5h/7d usage quota card, and Chat-only Auto High thinking level for Gemini Android
+author=nonlog
+version=0.1.0
+versionCode=100
+minApiVersion=101
+targetApiVersion=101
+staticScope=true

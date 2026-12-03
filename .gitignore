@@ -1,0 +1,33 @@
+.gradle/
+.gradle-user-home/
+.kotlin/
+build/
+app/build/
+libxposed-stubs/build/
+verification/
+logs/
+local.properties
+*.iml
+.idea/
+.vs/
+.omc/
+.omo/
+.agents/
+screenshots/
+
+# Local checkpoints, test artifacts and secrets (never commit)
+.local/
+
+# Local-only decompiled COUI reference; never commit/push.
+/reference/coui-2.5.0-260802/
+
+# Local signing keystores (never commit)
+*.jks
+*.p12
+*.keystore
+*.keystore.base64
+
+# Personal & agent notes (never commit)
+AGENTS.md
+CONTEXT.md
+AOD_MIGRATION_RECORD.md

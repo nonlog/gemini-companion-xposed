@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Gemini Companion</string>
+    <string name="module_description">Sidebar Projects, 5h/7d usage quota card, and Chat-only Auto High thinking level for Gemini Android.</string>
+</resources>
