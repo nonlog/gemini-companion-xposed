@@ -104,16 +104,37 @@ class CompanionProvider : ContentProvider() {
 object CompanionBridge {
     private const val FALLBACK_PREFS = "gxu_android_fallback_store_v1"
 
+    @Volatile
+    private var providerAvailable: Boolean = true
+
+    @Volatile
+    private var remotePrefs: android.content.SharedPreferences? = null
+
+    fun setRemotePreferences(prefs: android.content.SharedPreferences?) {
+        remotePrefs = prefs
+    }
+
     private fun safeCall(context: Context, method: String, arg: String? = null): Bundle? {
+        if (!providerAvailable) return null
         return try {
             context.contentResolver.call(CompanionProvider.CONTENT_URI, method, arg, null)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is IllegalArgumentException && t.message?.contains("Unknown authority") == true) {
+                providerAvailable = false
+                android.util.Log.i(
+                    "GeminiCompanion",
+                    "CompanionProvider hidden from host process; using local + remote preferences",
+                )
+            } else {
+                android.util.Log.w("GeminiCompanion", "CompanionBridge.safeCall($method) failed: ${t.javaClass.simpleName}: ${t.message}")
+            }
             null
         }
     }
 
     fun loadSettings(context: Context): CompanionSettings {
         val raw = safeCall(context, CompanionProvider.METHOD_GET_SETTINGS)?.getString(CompanionProvider.KEY_JSON)
+            ?: remotePrefs?.getString(CompanionProvider.PREF_SETTINGS, null)
             ?: context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE).getString("settings", null)
         return CompanionSettings.fromJsonString(raw)
     }
@@ -127,6 +148,7 @@ object CompanionBridge {
     fun loadProjects(context: Context): ProjectStoreState {
         val raw = safeCall(context, CompanionProvider.METHOD_GET_PROJECTS)?.getString(CompanionProvider.KEY_JSON)
             ?: context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE).getString("projects", null)
+            ?: remotePrefs?.getString(CompanionProvider.PREF_PROJECTS, null)
         return ProjectStoreState.fromJsonString(raw)
     }
 
@@ -139,6 +161,7 @@ object CompanionBridge {
     fun loadQuota(context: Context): QuotaSnapshot? {
         val raw = safeCall(context, CompanionProvider.METHOD_GET_QUOTA)?.getString(CompanionProvider.KEY_JSON)
             ?: context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE).getString("quota", null)
+            ?: remotePrefs?.getString(CompanionProvider.PREF_QUOTA, null)
         return QuotaSnapshot.fromJsonString(raw)
     }
 

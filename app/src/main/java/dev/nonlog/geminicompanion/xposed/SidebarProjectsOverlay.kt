@@ -65,11 +65,17 @@ class SidebarProjectsOverlay(
         val pill = ensurePillButton(drawerContainer)
         val state = CompanionBridge.loadProjects(activity)
         val count = state.projects.size
-        pill.text = if (count > 0) "Projects ($count)" else "Projects"
-        pill.visibility = View.VISIBLE
-        pill.bringToFront()
+        val nextLabel = if (count > 0) "Projects ($count)" else "Projects"
+        if (pill.text?.toString() != nextLabel) {
+            pill.text = nextLabel
+        }
+        if (pill.visibility != View.VISIBLE) {
+            pill.visibility = View.VISIBLE
+            pill.bringToFront()
+        }
 
-        if (isPanelOpen) {
+        if (isPanelOpen && panelContainer?.visibility != View.VISIBLE) {
+            panelContainer?.visibility = View.VISIBLE
             panelContainer?.bringToFront()
         }
     }

@@ -72,8 +72,11 @@ class QuotaCardOverlay(
         }
 
         val badge = ensureBadgeView(drawerContainer)
-        badge.visibility = View.VISIBLE
-        badge.bringToFront()
+        val wasVisible = badge.visibility == View.VISIBLE
+        if (!wasVisible) {
+            badge.visibility = View.VISIBLE
+            badge.bringToFront()
+        }
         renderBadge(settings)
 
         val now = System.currentTimeMillis()
@@ -125,16 +128,22 @@ class QuotaCardOverlay(
             setOnClickListener { showQuotaDialog() }
         }
 
-        fun buildRow(prefix: String, accentHex: String): Triple<LinearLayout, View, TextView> {
+        fun buildRow(prefix: String, accentHex: String, topMarginDp: Float = 0f): Triple<LinearLayout, View, TextView> {
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    if (topMarginDp > 0f) topMargin = dp(topMarginDp)
+                }
             }
             val lbl = TextView(activity).apply {
                 text = prefix
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(textColor)
-                layoutParams = LinearLayout.LayoutParams(dp(20f), ViewGroup.LayoutParams.WRAP_CONTENT)
+                layoutParams = LinearLayout.LayoutParams(dp(22f), ViewGroup.LayoutParams.WRAP_CONTENT)
             }
             val track = FrameLayout(activity).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(58f), dp(4f)).apply {
@@ -157,11 +166,11 @@ class QuotaCardOverlay(
 
             val pctTv = TextView(activity).apply {
                 text = "--%"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(textColor)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 gravity = Gravity.END
-                layoutParams = LinearLayout.LayoutParams(dp(30f), ViewGroup.LayoutParams.WRAP_CONTENT)
+                layoutParams = LinearLayout.LayoutParams(dp(34f), ViewGroup.LayoutParams.WRAP_CONTENT)
             }
 
             row.addView(lbl)
@@ -170,15 +179,10 @@ class QuotaCardOverlay(
             return Triple(row, fill, pctTv)
         }
 
-        val (r5h, fill5h, val5h) = buildRow("5h", if (dark) "#A8C7FA" else "#0B57D0")
-        val (rWk, fillWk, valWk) = buildRow("7d", if (dark) "#7CACF8" else "#4C8DF6")
-        (rWk.layoutParams as? LinearLayout.LayoutParams)?.topMargin = dp(4f)
+        val (r5h, fill5h, val5h) = buildRow("5h", if (dark) "#A8C7FA" else "#0B57D0", topMarginDp = 0f)
+        val (rWk, fillWk, valWk) = buildRow("7d", if (dark) "#7CACF8" else "#4C8DF6", topMarginDp = 4f)
 
-        val spacer = View(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(1, dp(4f))
-        }
         card.addView(r5h)
-        card.addView(spacer)
         card.addView(rWk)
 
         // Mount in the bottom-center gap between "Adam ULTRA" (left) and "Settings" gear (right)
@@ -222,9 +226,13 @@ class QuotaCardOverlay(
                 return
             }
             val shown = if (settings.showRemainingMode) win.remainingPct else win.usedPct
-            tv.text = "$shown%"
-            fill.layoutParams = fill.layoutParams.apply {
-                width = (trackWidthPx * (shown / 100f)).toInt().coerceAtLeast(if (shown > 0) dp(2f) else 0)
+            val nextText = "$shown%"
+            if (tv.text?.toString() != nextText) {
+                tv.text = nextText
+            }
+            val nextWidth = (trackWidthPx * (shown / 100f)).toInt().coerceAtLeast(if (shown > 0) dp(2f) else 0)
+            if (fill.layoutParams.width != nextWidth) {
+                fill.layoutParams = fill.layoutParams.apply { width = nextWidth }
             }
             (fill.background as? GradientDrawable)?.setColor(severityColor(win.usedPct, dark, defaultHex))
         }

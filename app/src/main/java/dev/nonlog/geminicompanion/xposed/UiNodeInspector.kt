@@ -5,7 +5,9 @@ import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeProvider
 import android.widget.TextView
+import java.lang.reflect.Method
 import java.util.Locale
 
 data class UiNodeSnapshot(
@@ -17,10 +19,23 @@ data class UiNodeSnapshot(
     val checked: Boolean,
     val viewRef: View?,
     val a11yNode: AccessibilityNodeInfo?,
+    val a11yProvider: AccessibilityNodeProvider? = null,
+    val virtualNodeId: Int = AccessibilityNodeProvider.HOST_VIEW_ID,
+    val clickableVirtualId: Int? = null,
 ) {
     val label: String get() = text.ifBlank { contentDesc }
 
     fun performClick(): Boolean {
+        val provider = a11yProvider
+        if (provider != null) {
+            val targetId = clickableVirtualId ?: if (clickable) virtualNodeId else null
+            if (targetId != null) {
+                val ok = runCatching {
+                    provider.performAction(targetId, AccessibilityNodeInfo.ACTION_CLICK, null)
+                }.getOrDefault(false)
+                if (ok) return true
+            }
+        }
         if (a11yNode != null) {
             var cur: AccessibilityNodeInfo? = a11yNode
             for (depth in 0..4) {
@@ -48,6 +63,25 @@ data class UiNodeSnapshot(
 }
 
 object UiNodeInspector {
+    private val getChildIdMethod: Method? by lazy {
+        runCatching {
+            AccessibilityNodeInfo::class.java.getMethod("getChildId", Int::class.javaPrimitiveType)
+        }.getOrNull()
+    }
+
+    private val getVirtualDescendantIdMethod: Method? by lazy {
+        runCatching {
+            AccessibilityNodeInfo::class.java.getMethod("getVirtualDescendantId", Long::class.javaPrimitiveType)
+        }.getOrNull()
+    }
+
+    private fun extractVirtualId(childNodeId: Long): Int {
+        val reflected = runCatching {
+            getVirtualDescendantIdMethod?.invoke(null, childNodeId) as? Int
+        }.getOrNull()
+        return reflected ?: ((childNodeId ushr 32).toInt())
+    }
+
     /**
      * Collects semantic nodes from both traditional Android Views and Jetpack Compose
      * (via AccessibilityNodeProvider on AndroidComposeView) without relying on obfuscated classes.
@@ -55,48 +89,70 @@ object UiNodeInspector {
     fun collectNodes(root: View?, maxNodes: Int = 350): List<UiNodeSnapshot> {
         if (root == null || root.visibility != View.VISIBLE) return emptyList()
         val out = ArrayList<UiNodeSnapshot>(64)
-        val visitedA11y = HashSet<Int>()
+        val visitedVirtualIds = HashSet<Long>()
 
-        fun walkA11y(node: AccessibilityNodeInfo?, hostView: View?) {
-            if (node == null || out.size >= maxNodes) return
-            val key = System.identityHashCode(node)
-            if (!visitedA11y.add(key)) return
+        fun walkProvider(
+            provider: AccessibilityNodeProvider,
+            hostView: View,
+            virtualId: Int,
+            inheritedClickableId: Int?,
+            depth: Int,
+        ) {
+            if (depth > 32 || out.size >= maxNodes) return
+            val visitKey = (System.identityHashCode(provider).toLong() shl 32) or (virtualId.toLong() and 0xFFFFFFFFL)
+            if (!visitedVirtualIds.add(visitKey)) return
+
+            val node = runCatching { provider.createAccessibilityNodeInfo(virtualId) }.getOrNull() ?: return
+            val isClickable = runCatching { node.isClickable }.getOrDefault(false)
+            val clickableId = if (isClickable) virtualId else inheritedClickableId
 
             val r = Rect()
             runCatching { node.getBoundsInScreen(r) }
-            val text = node.text?.toString()?.trim().orEmpty()
-            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val text = runCatching { node.text?.toString()?.trim().orEmpty() }.getOrDefault("")
+            val desc = runCatching { node.contentDescription?.toString()?.trim().orEmpty() }.getOrDefault("")
             if ((text.isNotEmpty() || desc.isNotEmpty()) && r.width() > 0 && r.height() > 0) {
                 out.add(
                     UiNodeSnapshot(
                         text = text,
                         contentDesc = desc,
                         bounds = r,
-                        clickable = node.isClickable,
-                        selected = node.isSelected,
-                        checked = node.isChecked,
+                        clickable = isClickable,
+                        selected = runCatching { node.isSelected }.getOrDefault(false),
+                        checked = runCatching { node.isChecked }.getOrDefault(false),
                         viewRef = hostView,
                         a11yNode = node,
+                        a11yProvider = provider,
+                        virtualNodeId = virtualId,
+                        clickableVirtualId = clickableId,
                     )
                 )
             }
-            val count = runCatching { node.childCount }.getOrDefault(0)
-            for (i in 0 until count) {
-                if (out.size >= maxNodes) break
-                val child = runCatching { node.getChild(i) }.getOrNull()
-                if (child != null) walkA11y(child, hostView)
+
+            val childCount = runCatching { node.childCount }.getOrDefault(0)
+            val childIdGetter = getChildIdMethod
+            if (childCount > 0 && childIdGetter != null) {
+                for (i in 0 until childCount) {
+                    if (out.size >= maxNodes) break
+                    val rawId = runCatching { childIdGetter.invoke(node, i) as? Long }.getOrNull() ?: continue
+                    val childVirtualId = extractVirtualId(rawId)
+                    if (childVirtualId != virtualId) {
+                        walkProvider(provider, hostView, childVirtualId, clickableId, depth + 1)
+                    }
+                }
             }
         }
 
         fun walkView(v: View) {
             if (out.size >= maxNodes || v.visibility != View.VISIBLE) return
-            val clsName = v.javaClass.name
-            val isComposeHost = clsName.contains("AndroidComposeView") || clsName.contains("ComposeView")
-            if (isComposeHost) {
-                val rootNode = runCatching { v.createAccessibilityNodeInfo() }.getOrNull()
-                if (rootNode != null) {
-                    walkA11y(rootNode, v)
-                }
+            val provider = runCatching { v.accessibilityNodeProvider }.getOrNull()
+            if (provider != null) {
+                walkProvider(
+                    provider = provider,
+                    hostView = v,
+                    virtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
+                    inheritedClickableId = null,
+                    depth = 0,
+                )
             }
 
             if (v is TextView) {

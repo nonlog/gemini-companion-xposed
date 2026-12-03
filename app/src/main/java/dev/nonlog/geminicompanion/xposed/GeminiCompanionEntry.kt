@@ -9,6 +9,7 @@ import dev.nonlog.geminicompanion.storage.CompanionBridge
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
+import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -19,65 +20,102 @@ class GeminiCompanionEntry : XposedModule() {
         private const val ROBIN_MAIN_ACTIVITY =
             "com.google.android.apps.search.assistant.surfaces.voice.robin.main.MainActivity"
 
-        private val HOOKED = AtomicBoolean(false)
+        private val HOOKS_INSTALLED = AtomicBoolean(false)
         private val LIFECYCLE_REGISTERED = AtomicBoolean(false)
-        private val controllers = WeakHashMap<Activity, GeminiOverlayController>()
+        private val controllers = Collections.synchronizedMap(WeakHashMap<Activity, GeminiOverlayController>())
     }
 
     private var currentProcessName: String = ""
 
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
         currentProcessName = param.processName
-        log(Log.INFO, TAG, "Loaded Gemini Companion in process=$currentProcessName api=$apiVersion")
+        runCatching {
+            val m = this.javaClass.getMethod("getRemotePreferences", String::class.java)
+            val remote = m.invoke(this, dev.nonlog.geminicompanion.storage.CompanionProvider.PREFS_NAME) as? android.content.SharedPreferences
+            CompanionBridge.setRemotePreferences(remote)
+        }
+        log(Log.INFO, TAG, "Loaded Gemini Companion v0.1.1 in process=$currentProcessName api=$apiVersion")
     }
 
     override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
         if (param.packageName != GOOGLE_APP_PKG) return
-        installApplicationHook()
+        installHooks()
     }
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         if (param.packageName != GOOGLE_APP_PKG) return
-        installApplicationHook()
+        installHooks()
     }
 
-    private fun installApplicationHook() {
-        if (!HOOKED.compareAndSet(false, true)) return
-        try {
-            val onCreateMethod = Application::class.java.getDeclaredMethod("onCreate")
-            hook(onCreateMethod)
+    private fun installHooks() {
+        if (!HOOKS_INSTALLED.compareAndSet(false, true)) return
+
+        // 1. Hook Application.attach(Context) — always invoked by LoadedApk even if subclass skips super.onCreate()
+        runCatching {
+            val attachMethod = Application::class.java.getDeclaredMethod("attach", Context::class.java)
+            hook(attachMethod)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
                     val res = chain.proceed()
                     val app = chain.thisObject as? Application
                     if (app != null) {
-                        registerActivityCallbacks(app)
+                        registerActivityCallbacks(app, "Application.attach")
                     }
                     res
                 }
-            log(Log.INFO, TAG, "Hooked Application.onCreate for $GOOGLE_APP_PKG ($currentProcessName)")
-        } catch (t: Throwable) {
-            HOOKED.set(false)
-            log(Log.ERROR, TAG, "Failed to hook Application.onCreate", t)
+            log(Log.INFO, TAG, "Hooked Application.attach in $currentProcessName")
+        }.onFailure { t ->
+            log(Log.ERROR, TAG, "Failed to hook Application.attach", t)
+        }
+
+        // 2. Direct Activity.onResume() hook as belt-and-suspenders guarantee for Robin MainActivity
+        runCatching {
+            val onResumeMethod = Activity::class.java.getDeclaredMethod("onResume")
+            hook(onResumeMethod)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val res = chain.proceed()
+                    val activity = chain.thisObject as? Activity
+                    if (activity != null && activity.javaClass.name == ROBIN_MAIN_ACTIVITY) {
+                        ensureControllerAttached(activity, "Activity.onResume")
+                    }
+                    res
+                }
+            log(Log.INFO, TAG, "Hooked Activity.onResume in $currentProcessName")
+        }.onFailure { t ->
+            log(Log.ERROR, TAG, "Failed to hook Activity.onResume", t)
         }
     }
 
-    private fun registerActivityCallbacks(app: Application) {
+    private fun ensureControllerAttached(activity: Activity, source: String) {
+        runCatching { CompanionBridge.recordHeartbeat(activity, currentProcessName.ifBlank { GOOGLE_APP_PKG }) }
+        val existing = controllers[activity]
+        if (existing != null) {
+            existing.onResume()
+            return
+        }
+        log(Log.INFO, TAG, "Attaching GeminiOverlayController to MainActivity via $source")
+        val ctrl = GeminiOverlayController(activity)
+        controllers[activity] = ctrl
+        ctrl.attach()
+    }
+
+    private fun registerActivityCallbacks(app: Application, source: String) {
         if (!LIFECYCLE_REGISTERED.compareAndSet(false, true)) return
+        log(Log.INFO, TAG, "Registering ActivityLifecycleCallbacks via $source ($currentProcessName)")
         runCatching { CompanionBridge.recordHeartbeat(app, currentProcessName.ifBlank { GOOGLE_APP_PKG }) }
 
         app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
                 if (activity.javaClass.name == ROBIN_MAIN_ACTIVITY) {
-                    runCatching { CompanionBridge.recordHeartbeat(activity, currentProcessName) }
-                    val ctrl = GeminiOverlayController(activity)
-                    controllers[activity] = ctrl
-                    ctrl.attach()
+                    ensureControllerAttached(activity, "Lifecycle.onActivityCreated")
                 }
             }
 
             override fun onActivityResumed(activity: Activity) {
-                controllers[activity]?.onResume()
+                if (activity.javaClass.name == ROBIN_MAIN_ACTIVITY) {
+                    ensureControllerAttached(activity, "Lifecycle.onActivityResumed")
+                }
             }
 
             override fun onActivityDestroyed(activity: Activity) {

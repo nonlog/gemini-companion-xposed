@@ -24,6 +24,7 @@ class GeminiOverlayController(
     private var attached = false
     private var destroyed = false
     private var syncPending = false
+    private var lastDrawerOpen: Boolean? = null
 
     private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
         scheduleSync(delayMs = 140L)
@@ -97,6 +98,14 @@ class GeminiOverlayController(
                 it.contentDesc.equals("Settings", ignoreCase = true) ||
                 it.text.equals("New chat", ignoreCase = true) ||
                 it.text.equals("Notebooks", ignoreCase = true)
+        }
+
+        if (lastDrawerOpen != drawerOpen) {
+            lastDrawerOpen = drawerOpen
+            android.util.Log.i(
+                "GeminiCompanion",
+                "Drawer state changed: open=$drawerOpen drawerFound=${drawer != null} nodes=${drawerNodes.size}",
+            )
         }
 
         if (drawer != null && drawerOpen) {
