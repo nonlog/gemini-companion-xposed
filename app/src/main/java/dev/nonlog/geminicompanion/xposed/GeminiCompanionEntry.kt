@@ -34,20 +34,21 @@ class GeminiCompanionEntry : XposedModule() {
             val remote = m.invoke(this, dev.nonlog.geminicompanion.storage.CompanionProvider.PREFS_NAME) as? android.content.SharedPreferences
             CompanionBridge.setRemotePreferences(remote)
         }
-        log(Log.INFO, TAG, "Loaded Gemini Companion v0.2.0 in process=$currentProcessName api=$apiVersion")
+        log(Log.INFO, TAG, "Loaded Gemini Companion v0.3.0 in process=$currentProcessName api=$apiVersion")
     }
 
     override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
         if (param.packageName != GOOGLE_APP_PKG) return
-        installHooks()
+        installHooks(param.defaultClassLoader)
     }
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         if (param.packageName != GOOGLE_APP_PKG) return
-        installHooks()
+        installHooks(param.classLoader)
     }
 
-    private fun installHooks() {
+    private fun installHooks(classLoader: ClassLoader) {
+        NativeRobinHooks.install(this, classLoader)
         if (!HOOKS_INSTALLED.compareAndSet(false, true)) return
 
         // 1. Hook Application.attach(Context) — always invoked by LoadedApk even if subclass skips super.onCreate()
@@ -59,6 +60,9 @@ class GeminiCompanionEntry : XposedModule() {
                     val res = chain.proceed()
                     val app = chain.thisObject as? Application
                     if (app != null) {
+                        NativeRobinHooks.appContext = app
+                        app.classLoader?.let { NativeRobinHooks.install(this@GeminiCompanionEntry, it) }
+                        NativeRobinHooks.refreshCache(app)
                         registerActivityCallbacks(app, "Application.attach")
                     }
                     res
@@ -88,6 +92,7 @@ class GeminiCompanionEntry : XposedModule() {
     }
 
     private fun ensureControllerAttached(activity: Activity, source: String) {
+        NativeRobinHooks.appContext = activity.applicationContext ?: activity
         runCatching { CompanionBridge.recordHeartbeat(activity, currentProcessName.ifBlank { GOOGLE_APP_PKG }) }
         val existing = controllers[activity]
         if (existing != null) {

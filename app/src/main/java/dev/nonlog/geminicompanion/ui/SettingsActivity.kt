@@ -51,8 +51,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.font.FontWeight
@@ -69,40 +67,41 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 
+// Authentic Google / Gemini Material 3 Blue Color Scheme (zero black primary buttons)
 private val GeminiLightColors = lightColorScheme(
-    primary = Color(0xFF1F1F1F),
+    primary = Color(0xFF0B57D0),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFEDEDED),
-    onPrimaryContainer = Color(0xFF1F1F1F),
-    secondary = Color(0xFF5F6368),
-    secondaryContainer = Color(0xFFF4F4F4),
-    onSecondaryContainer = Color(0xFF1F1F1F),
-    background = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFFD3E3FD),
+    onPrimaryContainer = Color(0xFF041E49),
+    secondary = Color(0xFF00639B),
+    secondaryContainer = Color(0xFFC2E7FF),
+    onSecondaryContainer = Color(0xFF001D35),
+    background = Color(0xFFF8FAFD),
     onBackground = Color(0xFF1F1F1F),
-    surface = Color(0xFFF8F9FA),
+    surface = Color(0xFFFFFFFF),
     onSurface = Color(0xFF1F1F1F),
-    surfaceVariant = Color(0xFFF2F2F2),
-    onSurfaceVariant = Color(0xFF5F6368),
-    outline = Color(0xFFE0E2E5),
-    outlineVariant = Color(0xFFECEEF0),
+    surfaceVariant = Color(0xFFF0F4F9),
+    onSurfaceVariant = Color(0xFF444746),
+    outline = Color(0xFFC4C7C5),
+    outlineVariant = Color(0xFFDDE3EA),
 )
 
 private val GeminiDarkColors = darkColorScheme(
-    primary = Color(0xFFE3E3E3),
-    onPrimary = Color(0xFF131314),
-    primaryContainer = Color(0xFF282A2C),
-    onPrimaryContainer = Color(0xFFE3E3E3),
-    secondary = Color(0xFF9AA0A6),
-    secondaryContainer = Color(0xFF282A2C),
-    onSecondaryContainer = Color(0xFFE3E3E3),
+    primary = Color(0xFFA8C7FA),
+    onPrimary = Color(0xFF062E6F),
+    primaryContainer = Color(0xFF004A77),
+    onPrimaryContainer = Color(0xFFD3E3FD),
+    secondary = Color(0xFF7FCFFF),
+    secondaryContainer = Color(0xFF004A77),
+    onSecondaryContainer = Color(0xFFC2E7FF),
     background = Color(0xFF131314),
     onBackground = Color(0xFFE3E3E3),
     surface = Color(0xFF1E1F20),
     onSurface = Color(0xFFE3E3E3),
     surfaceVariant = Color(0xFF282A2C),
-    onSurfaceVariant = Color(0xFF9AA0A6),
-    outline = Color(0xFF3C4043),
-    outlineVariant = Color(0xFF2D2E30),
+    onSurfaceVariant = Color(0xFFC4C7C5),
+    outline = Color(0xFF444746),
+    outlineVariant = Color(0xFF333537),
 )
 
 class SettingsActivity : ComponentActivity() {
@@ -218,32 +217,6 @@ class SettingsActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun GeminiSparkleLogo(modifier: Modifier = Modifier) {
-        Canvas(modifier = modifier) {
-            val w = size.width
-            val h = size.height
-            val cx = w / 2f
-            val cy = h / 2f
-            val path = Path().apply {
-                moveTo(cx, 0f)
-                cubicTo(cx, cy * 0.56f, w - cx * 0.56f, cy, w, cy)
-                cubicTo(w - cx * 0.56f, cy, cx, h - cy * 0.56f, cx, h)
-                cubicTo(cx, h - cy * 0.56f, cx * 0.56f, cy, 0f, cy)
-                cubicTo(cx * 0.56f, cy, cx, cy * 0.56f, cx, 0f)
-                close()
-            }
-            drawPath(
-                path = path,
-                brush = Brush.linearGradient(
-                    colors = listOf(Color(0xFF4285F4), Color(0xFF9B72CB), Color(0xFFD96570)),
-                    start = Offset(0f, 0f),
-                    end = Offset(w, h),
-                ),
-            )
-        }
-    }
-
-    @Composable
     private fun GeminiSectionCard(
         title: String,
         content: @Composable () -> Unit,
@@ -283,7 +256,7 @@ class SettingsActivity : ComponentActivity() {
                 .padding(horizontal = 18.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // Gemini-styled top hero header
+            // Google Material 3 top hero header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -293,7 +266,7 @@ class SettingsActivity : ComponentActivity() {
             ) {
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(46.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(Color(0xFF1A73E8)),
                     contentAlignment = Alignment.Center,
@@ -330,9 +303,10 @@ class SettingsActivity : ComponentActivity() {
                             color = MaterialTheme.colorScheme.primaryContainer,
                         ) {
                             Text(
-                                text = "v0.2.1",
+                                text = "v0.3.0",
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                 style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                             )
                         }
@@ -342,7 +316,7 @@ class SettingsActivity : ComponentActivity() {
                         val fmt = SimpleDateFormat("HH:mm", Locale.US).format(Date(hbTs))
                         "LSPosed active · synced $fmt"
                     } else {
-                        "LSPosed module for Gemini Android"
+                        "Native Compose LSPosed module for Gemini Android"
                     }
                     Text(
                         text = subtitle,
@@ -352,7 +326,6 @@ class SettingsActivity : ComponentActivity() {
                 }
             }
 
-            // Features card
             GeminiSectionCard(title = "Sidebar & Experience") {
                 ToggleRow(
                     title = "Enable module",
@@ -362,25 +335,25 @@ class SettingsActivity : ComponentActivity() {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 ToggleRow(
                     title = "Sidebar Projects",
-                    desc = "Organize chats into colored folders inside Gemini sidebar",
+                    desc = "Native Compose Project folders & long-press 'Move to project'",
                     checked = settings.projectsEnabled,
                 ) { v -> updateSettings { it.copy(projectsEnabled = v) } }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 ToggleRow(
                     title = "Replace Notebooks with Projects",
-                    desc = "Seamlessly render Projects in place of the Notebooks section",
+                    desc = "Render Projects seamlessly in place of the Notebooks section",
                     checked = settings.replaceNotebooks,
                 ) { v -> updateSettings { it.copy(replaceNotebooks = v) } }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 ToggleRow(
                     title = "5h / 7d Usage Quota Bar",
-                    desc = "Minimal borderless progress bars beside your profile",
+                    desc = "Stationary borderless progress bars in the sidebar footer",
                     checked = settings.quotaCardEnabled,
                 ) { v -> updateSettings { it.copy(quotaCardEnabled = v) } }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 ToggleRow(
                     title = "Auto High Thinking (Chat only)",
-                    desc = "Switch manual models to High thinking in Chat mode; skips Task",
+                    desc = "Silently switch manual Chat models to High; skips Task & Auto",
                     checked = settings.autoHighEnabled,
                 ) { v -> updateSettings { it.copy(autoHighEnabled = v) } }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -391,7 +364,6 @@ class SettingsActivity : ComponentActivity() {
                 ) { v -> updateSettings { it.copy(showRemainingMode = v) } }
             }
 
-            // WebDAV Sync card
             GeminiSectionCard(title = "WebDAV Sync (Desktop ↔ Android)") {
                 Text(
                     text = "Share the same gemini-projects.json file with the Chrome Gemini Companion userscript.",
@@ -459,13 +431,16 @@ class SettingsActivity : ComponentActivity() {
                     onClick = { saveAndSyncWebDav() },
                     enabled = !davSyncing,
                     shape = RoundedCornerShape(99.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(if (davSyncing) "Syncing…" else "Save & Sync Now")
+                    Text(if (davSyncing) "Syncing…" else "Save & Sync Now", fontWeight = FontWeight.Medium)
                 }
             }
 
-            // Quota snapshot card
             GeminiSectionCard(title = "Usage Quota Snapshot") {
                 val snap = quota
                 if (snap == null || !snap.hasData) {
@@ -484,6 +459,8 @@ class SettingsActivity : ComponentActivity() {
                         }
                         LinearProgressIndicator(
                             progress = { shown / 100f },
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(6.dp)
@@ -500,6 +477,8 @@ class SettingsActivity : ComponentActivity() {
                         }
                         LinearProgressIndicator(
                             progress = { shown / 100f },
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(6.dp)
@@ -510,7 +489,6 @@ class SettingsActivity : ComponentActivity() {
                 }
             }
 
-            // Projects local backup card
             val totalChats = projects.projects.sumOf { it.items.size }
             GeminiSectionCard(title = "Projects (${projects.projects.size} folders · $totalChats chats)") {
                 for (p in projects.projects) {
@@ -519,7 +497,7 @@ class SettingsActivity : ComponentActivity() {
                             modifier = Modifier
                                 .size(10.dp)
                                 .clip(CircleShape)
-                                .background(Color(android.graphics.Color.parseColor(p.color))),
+                                .background(MaterialTheme.colorScheme.primary),
                         )
                         Text(p.name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                         Text("${p.items.size}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -557,11 +535,18 @@ class SettingsActivity : ComponentActivity() {
             Button(
                 onClick = {
                     val launch = packageManager.getLaunchIntentForPackage("com.google.android.apps.bard")
-                        ?: Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://gemini.google.com/app"))
-                    startActivity(launch)
+                        ?: Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://gemini.google.com/app")).apply {
+                            setPackage("com.google.android.googlequicksearchbox")
+                        }
+                    runCatching { startActivity(launch) }.onFailure {
+                        startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://gemini.google.com/app")))
+                    }
                 },
                 shape = RoundedCornerShape(99.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp),
@@ -590,6 +575,9 @@ class SettingsActivity : ComponentActivity() {
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
                     checkedTrackColor = MaterialTheme.colorScheme.primary,
+                    uncheckedThumbColor = MaterialTheme.colorScheme.outline,
+                    uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    uncheckedBorderColor = MaterialTheme.colorScheme.outline,
                 ),
             )
         }

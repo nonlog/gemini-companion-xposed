@@ -39,15 +39,17 @@ class ProjectModelsTest {
         assertEquals("Conduit", state.projects[0].name)
         assertEquals("proj_abc", state.findProjectForChat(convId = "c_c919fcece40da601")?.id)
 
-        val (withVps, vps) = state.createProject("VPS", "#34a853")
+        val (withVps, vps) = state.createProject("VPS", "#34a853", iconId = 12)
         assertNotNull(vps)
-        state = withVps.assignChat(vps!!.id, "c919fcece40da601", "Conduit 项目阶段四修复")
+        assertEquals(12, vps!!.iconId)
+        state = withVps.assignChat(vps.id, "c919fcece40da601", "Conduit 项目阶段四修复")
         assertEquals(vps.id, state.findProjectForChat(convId = "c919fcece40da601")?.id)
         assertEquals(0, state.projects.first { it.id == "proj_abc" }.items.size)
 
         val exported = state.toJsonString()
         val reimported = ProjectStoreState.fromJsonString(exported)
         assertEquals(2, reimported.projects.size)
+        assertEquals(12, reimported.projects.first { it.name == "VPS" }.iconId)
         assertEquals("VPS", reimported.findProjectForChat(title = "Conduit 项目阶段四修复")?.name)
 
         val removed = reimported.removeChat(convId = "c919fcece40da601")

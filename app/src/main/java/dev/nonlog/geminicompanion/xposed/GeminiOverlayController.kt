@@ -16,11 +16,13 @@ class GeminiOverlayController(
     private var settings: CompanionSettings = CompanionSettings()
     private val projectsOverlay = SidebarProjectsOverlay(activity, mainHandler) { updated ->
         settings = updated
-        scheduleSync(delayMs = 50L)
+        NativeRobinHooks.notifyStateChanged(activity)
+        scheduleSync(delayMs = 40L)
     }
     private val quotaOverlay = QuotaCardOverlay(activity, mainHandler) { updated ->
         settings = updated
-        scheduleSync(delayMs = 50L)
+        NativeRobinHooks.notifyStateChanged(activity)
+        scheduleSync(delayMs = 40L)
     }
     private val autoHighController = AutoHighController(activity, mainHandler)
 
@@ -32,7 +34,13 @@ class GeminiOverlayController(
 
     private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
         val d = activePreDrawDrawer
-        if (!destroyed && d != null && lastDrawerOpen == true && settings.enabled && settings.replaceNotebooks) {
+        if (!destroyed &&
+            !NativeRobinHooks.isSideNavHookActive &&
+            d != null &&
+            lastDrawerOpen == true &&
+            settings.enabled &&
+            settings.replaceNotebooks
+        ) {
             projectsOverlay.syncScrollFrame(d, settings)
         }
         true
@@ -49,10 +57,55 @@ class GeminiOverlayController(
         }
     }
 
+    private fun bindNativeCallbacks() {
+        NativeRobinHooks.appContext = activity.applicationContext ?: activity
+        NativeRobinHooks.onNewProjectClicked = {
+            if (!destroyed && !activity.isFinishing) {
+                projectsOverlay.showCreateOrRenameSheet(null)
+            }
+        }
+        NativeRobinHooks.onProjectFolderClicked = { projectId ->
+            if (!destroyed && !activity.isFinishing) {
+                projectsOverlay.toggleProjectCollapsed(projectId)
+            }
+        }
+        NativeRobinHooks.onProjectFolderLongClicked = { projectId ->
+            if (!destroyed && !activity.isFinishing) {
+                projectsOverlay.showFolderOptionsById(projectId)
+            }
+        }
+        NativeRobinHooks.onMoveThreadRequested = { rawThreadId, title ->
+            if (!destroyed && !activity.isFinishing) {
+                projectsOverlay.showMoveChatToProjectSheet(rawThreadId, title)
+            }
+        }
+        NativeRobinHooks.onUnindexedChatClicked = { title ->
+            if (!destroyed && !activity.isFinishing) {
+                projectsOverlay.openUnindexedChat(title)
+            }
+        }
+        NativeRobinHooks.onQuotaCaptured = { snap ->
+            if (!destroyed && !activity.isFinishing) {
+                quotaOverlay.onQuotaUpdated(snap)
+            }
+        }
+        NativeRobinHooks.onIsTaskModeActive = {
+            val decor = activity.window?.decorView
+            if (decor != null && !destroyed) {
+                val nodes = UiNodeInspector.collectNodes(decor, maxNodes = 120)
+                autoHighController.detectWorkspaceMode(nodes) == "task"
+            } else {
+                false
+            }
+        }
+    }
+
     fun attach() {
         if (attached) return
         attached = true
         settings = CompanionBridge.loadSettings(activity)
+        bindNativeCallbacks()
+        NativeRobinHooks.refreshCache(activity)
         quotaOverlay.loadInitial()
         activity.intent?.dataString?.let { data ->
             projectsOverlay.updateCurrentChatContext(convId = data, title = null)
@@ -60,12 +113,14 @@ class GeminiOverlayController(
         runCatching {
             activity.window?.decorView?.viewTreeObserver?.addOnGlobalLayoutListener(layoutListener)
         }
-        scheduleSync(delayMs = 300L)
+        scheduleSync(delayMs = 260L)
     }
 
     fun onResume() {
         settings = CompanionBridge.loadSettings(activity)
-        scheduleSync(delayMs = 200L)
+        bindNativeCallbacks()
+        NativeRobinHooks.notifyStateChanged(activity)
+        scheduleSync(delayMs = 180L)
     }
 
     fun detach() {
@@ -80,6 +135,10 @@ class GeminiOverlayController(
     }
 
     private fun attachPreDrawListener(drawer: ViewGroup) {
+        if (NativeRobinHooks.isSideNavHookActive) {
+            detachPreDrawListener()
+            return
+        }
         if (activePreDrawDrawer === drawer) return
         detachPreDrawListener()
         activePreDrawDrawer = drawer
@@ -112,7 +171,7 @@ class GeminiOverlayController(
         ) as? ViewGroup
 
         val drawerNodes = if (drawer != null && drawer.visibility == View.VISIBLE && drawer.childCount > 0) {
-            UiNodeInspector.collectNodes(drawer, maxNodes = 260)
+            UiNodeInspector.collectNodes(drawer, maxNodes = 550)
         } else {
             emptyList()
         }
@@ -121,14 +180,15 @@ class GeminiOverlayController(
             it.contentDesc.equals("Close sidebar", ignoreCase = true) ||
                 it.contentDesc.equals("Settings", ignoreCase = true) ||
                 it.text.equals("New chat", ignoreCase = true) ||
-                it.text.equals("Notebooks", ignoreCase = true)
+                it.text.equals("Notebooks", ignoreCase = true) ||
+                it.text.equals("Projects", ignoreCase = true)
         }
 
         if (lastDrawerOpen != drawerOpen) {
             lastDrawerOpen = drawerOpen
             android.util.Log.i(
                 "GeminiCompanion",
-                "Drawer state changed: open=$drawerOpen drawerFound=${drawer != null} nodes=${drawerNodes.size}",
+                "Drawer state changed: open=$drawerOpen nativeSideNav=${NativeRobinHooks.isSideNavHookActive} nodes=${drawerNodes.size}",
             )
         }
 
@@ -143,7 +203,9 @@ class GeminiOverlayController(
 
             val allNodes = UiNodeInspector.collectNodes(decor, maxNodes = 180)
             quotaOverlay.onNativeUsageNodesObserved(allNodes)
-            autoHighController.maybeEnsureHigh(decor, settings, drawerVisible = false)
+            if (!NativeRobinHooks.isAutoHighHookActive) {
+                autoHighController.maybeEnsureHigh(decor, settings, drawerVisible = false)
+            }
         }
     }
 }

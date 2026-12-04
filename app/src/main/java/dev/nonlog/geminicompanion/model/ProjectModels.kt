@@ -37,6 +37,7 @@ data class ProjectFolder(
     val color: String,
     val collapsed: Boolean = false,
     val items: List<ProjectChatItem> = emptyList(),
+    val iconId: Int = 1,
 )
 
 data class ProjectStoreState(
@@ -55,6 +56,7 @@ data class ProjectStoreState(
             po.put("name", p.name)
             po.put("color", p.color)
             po.put("collapsed", p.collapsed)
+            if (p.iconId != 1) po.put("iconId", p.iconId)
             val itemsArr = JSONArray()
             for (it in p.items) {
                 val io = JSONObject()
@@ -83,7 +85,7 @@ data class ProjectStoreState(
         return null
     }
 
-    fun createProject(name: String, color: String? = null): Pair<ProjectStoreState, ProjectFolder?> {
+    fun createProject(name: String, color: String? = null, iconId: Int = 1): Pair<ProjectStoreState, ProjectFolder?> {
         val clean = name.trim().take(60)
         if (clean.isEmpty()) return this to null
         val folder = ProjectFolder(
@@ -92,11 +94,12 @@ data class ProjectStoreState(
             color = ProjectPalette.pick(color, projects.size),
             collapsed = false,
             items = emptyList(),
+            iconId = iconId.coerceIn(1, 19),
         )
         return copy(sectionCollapsed = false, projects = projects + folder) to folder
     }
 
-    fun updateProject(projectId: String, name: String? = null, color: String? = null, collapsed: Boolean? = null): ProjectStoreState {
+    fun updateProject(projectId: String, name: String? = null, color: String? = null, collapsed: Boolean? = null, iconId: Int? = null): ProjectStoreState {
         return copy(
             projects = projects.map { p ->
                 if (p.id != projectId) p
@@ -104,6 +107,7 @@ data class ProjectStoreState(
                     name = name?.trim()?.take(60)?.takeIf { it.isNotEmpty() } ?: p.name,
                     color = if (color != null) ProjectPalette.pick(color) else p.color,
                     collapsed = collapsed ?: p.collapsed,
+                    iconId = iconId?.coerceIn(1, 19) ?: p.iconId,
                 )
             }
         )
@@ -204,6 +208,7 @@ data class ProjectStoreState(
                     }
                     val color = ProjectPalette.pick(po.optString("color", ""), i)
                     val collapsed = po.optBoolean("collapsed", false)
+                    val iconId = po.optInt("iconId", 1).coerceIn(1, 19)
                     val itemsArr = po.optJSONArray("items")
                     val items = mutableListOf<ProjectChatItem>()
                     val seenConvs = mutableSetOf<String>()
@@ -218,7 +223,7 @@ data class ProjectStoreState(
                             items.add(ProjectChatItem(cid, href, title, addedAt))
                         }
                     }
-                    folders.add(ProjectFolder(id, name, color, collapsed, items))
+                    folders.add(ProjectFolder(id, name, color, collapsed, items, iconId))
                 }
                 ProjectStoreState(version = 1, sectionCollapsed = secCollapsed, projects = folders)
             } catch (_: Throwable) {
