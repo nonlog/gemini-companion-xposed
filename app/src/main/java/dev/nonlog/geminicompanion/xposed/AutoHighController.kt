@@ -3,6 +3,8 @@ package dev.nonlog.geminicompanion.xposed
 import android.app.Activity
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
+import android.view.KeyEvent
 import android.view.View
 import dev.nonlog.geminicompanion.model.CompanionSettings
 import java.util.Locale
@@ -17,7 +19,6 @@ class AutoHighController(
     private var lastAttemptAt = 0L
 
     fun detectWorkspaceMode(rootNodes: List<UiNodeSnapshot>): String {
-        // 1. New chat page segmented toggle (Chat vs Task)
         val taskTab = rootNodes.firstOrNull {
             it.text.equals("Task", ignoreCase = true) || it.text == "任务"
         }
@@ -29,7 +30,6 @@ class AutoHighController(
             if (chatTab.selected || chatTab.checked) return "chat"
         }
 
-        // 2. Existing Task conversation header pills (Complete / Running / Computer)
         val hasTaskHeaderPill = rootNodes.any { n ->
             n.bounds.top < 420 && (
                 n.text.equals("Complete", ignoreCase = true) ||
@@ -51,28 +51,44 @@ class AutoHighController(
 
         val toolbar = UiNodeInspector.findViewByResourceName(decorView, "assistant_robin_chat_compose_toolbar")
             ?: return
-        val toolbarNodes = UiNodeInspector.collectNodes(toolbar, maxNodes = 60)
+        val toolbarNodes = UiNodeInspector.collectNodes(toolbar, maxNodes = 80)
+
+        // Match model picker label in either text or contentDesc (handles split "Gemini" + "Neon" / "Pro")
         val modelNode = toolbarNodes.firstOrNull { n ->
+            val t = n.label.trim()
+            (n.clickable || n.clickableVirtualId != null) && (
+                t.startsWith("Gemini", ignoreCase = true) ||
+                    Regex("""^(?:Auto|Hydrogen|Neon|Carbon|Pro|Flash|Thinking)\b""", RegexOption.IGNORE_CASE).containsMatchIn(t)
+                )
+        } ?: toolbarNodes.firstOrNull { n ->
             val t = n.text.trim()
             t.startsWith("Gemini", ignoreCase = true) ||
-                Regex("""^(?:Auto|Hydrogen|Neon|Carbon)\b""", RegexOption.IGNORE_CASE).containsMatchIn(t)
+                Regex("""^(?:Auto|Hydrogen|Neon|Carbon|Pro|Flash|Thinking)\b""", RegexOption.IGNORE_CASE).containsMatchIn(t)
         } ?: return
 
-        val modelText = modelNode.text.trim()
-        val lower = modelText.lowercase(Locale.US)
+        val combinedModelText = toolbarNodes
+            .filter { it.bounds.left >= modelNode.bounds.left - 80 && it.bounds.right <= modelNode.bounds.right + 280 }
+            .map { it.label }
+            .filter { it.isNotBlank() && !it.equals("Open sidebar", ignoreCase = true) }
+            .distinct()
+            .joinToString(" ")
+            .trim()
+            .ifBlank { modelNode.label.trim() }
+
+        val lower = combinedModelText.lowercase(Locale.US)
         if (lower.contains("auto") || lower.contains("自动")) return
         if (Regex("""\bhigh\b|高""").containsMatchIn(lower)) {
-            doneScopes.add(modelText)
+            doneScopes.add(combinedModelText)
             return
         }
 
-        // Verify we are NOT in Task mode and NOT currently streaming
-        val allNodes = UiNodeInspector.collectNodes(decorView, maxNodes = 180)
+        val allNodes = UiNodeInspector.collectNodes(decorView, maxNodes = 200)
         val streaming = allNodes.any { it.contentDesc.contains("Stop generating", ignoreCase = true) }
         if (streaming) return
-        if (detectWorkspaceMode(allNodes) == "task") return
+        val mode = detectWorkspaceMode(allNodes)
+        if (mode == "task") return
 
-        val modelBase = modelText.replace(Regex("""\b(?:low|medium|high)\b""", RegexOption.IGNORE_CASE), "").trim()
+        val modelBase = combinedModelText.replace(Regex("""\b(?:low|medium|high)\b""", RegexOption.IGNORE_CASE), "").trim()
         val scopeKey = "chat::$modelBase"
         if (doneScopes.contains(scopeKey)) return
         val tries = attempts[scopeKey] ?: 0
@@ -82,23 +98,26 @@ class AutoHighController(
         lastAttemptAt = now
         inFlight = true
 
+        Log.i("GeminiCompanion", "AutoHigh: opening model picker for '$combinedModelText' (mode=$mode)")
         val opened = modelNode.performClick()
         if (!opened) {
+            Log.w("GeminiCompanion", "AutoHigh: performClick on modelNode failed")
             inFlight = false
             return
         }
 
-        // Wait for Compose popup window to render, then find Thinking level -> High
         mainHandler.postDelayed({
             try {
                 val popupRoots = UiNodeInspector.getAllRootViews().filter { it !== decorView && it.visibility == View.VISIBLE }
-                val popupNodes = popupRoots.flatMap { UiNodeInspector.collectNodes(it, maxNodes = 160) }
+                val popupNodes = popupRoots.flatMap { UiNodeInspector.collectNodes(it, maxNodes = 200) }
+                Log.i("GeminiCompanion", "AutoHigh: popupRoots=${popupRoots.size} nodes=${popupNodes.size}")
 
                 val directHigh = popupNodes.firstOrNull { n ->
-                    Regex("""^(?:high|高)(?:\b|\s|$)""", RegexOption.IGNORE_CASE).containsMatchIn(n.text.trim())
+                    Regex("""^(?:high|高)(?:\b|\s|$)""", RegexOption.IGNORE_CASE).containsMatchIn(n.label.trim())
                 }
                 if (directHigh != null) {
                     if (directHigh.performClick()) {
+                        Log.i("GeminiCompanion", "AutoHigh: selected direct High option '${directHigh.label}'")
                         doneScopes.add(scopeKey)
                     }
                     inFlight = false
@@ -106,32 +125,43 @@ class AutoHighController(
                 }
 
                 val thinkingTrigger = popupNodes.firstOrNull { n ->
-                    n.text.contains("Thinking level", ignoreCase = true) || n.text.contains("思考", ignoreCase = true)
+                    n.label.contains("Thinking level", ignoreCase = true) ||
+                        n.label.contains("Thinking", ignoreCase = true) ||
+                        n.label.contains("思考", ignoreCase = true)
                 }
                 if (thinkingTrigger != null && thinkingTrigger.performClick()) {
                     mainHandler.postDelayed({
                         try {
                             val subRoots = UiNodeInspector.getAllRootViews().filter { it !== decorView && it.visibility == View.VISIBLE }
-                            val subNodes = subRoots.flatMap { UiNodeInspector.collectNodes(it, maxNodes = 160) }
+                            val subNodes = subRoots.flatMap { UiNodeInspector.collectNodes(it, maxNodes = 200) }
                             val subHigh = subNodes.firstOrNull { n ->
-                                Regex("""^(?:high|高)(?:\b|\s|$)""", RegexOption.IGNORE_CASE).containsMatchIn(n.text.trim())
+                                Regex("""^(?:high|高)(?:\b|\s|$)""", RegexOption.IGNORE_CASE).containsMatchIn(n.label.trim())
                             }
                             if (subHigh != null && subHigh.performClick()) {
+                                Log.i("GeminiCompanion", "AutoHigh: selected sub-menu High option '${subHigh.label}'")
                                 doneScopes.add(scopeKey)
                             }
                         } finally {
                             inFlight = false
                         }
-                    }, 260L)
+                    }, 300L)
                 } else {
-                    // Popup has no Thinking level option (e.g., Task mode or account without thinking selector)
+                    Log.i("GeminiCompanion", "AutoHigh: no Thinking level option found in popup; dismissing")
                     doneScopes.add(scopeKey)
-                    runCatching { activity.onBackPressed() }
+                    dismissPopup()
                     inFlight = false
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.w("GeminiCompanion", "AutoHigh error: ${t.message}")
                 inFlight = false
             }
-        }, 320L)
+        }, 380L)
+    }
+
+    private fun dismissPopup() {
+        runCatching {
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK))
+            activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK))
+        }
     }
 }

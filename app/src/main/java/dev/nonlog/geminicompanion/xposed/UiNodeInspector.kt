@@ -250,6 +250,46 @@ object UiNodeInspector {
         return hit?.performClick() == true
     }
 
+    data class SidebarSectionBounds(
+        val notebooksTop: Int?,
+        val notebooksBottom: Int?,
+        val allHeaderTop: Int?,
+        val headerBottom: Int,
+        val footerTop: Int,
+    )
+
+    /**
+     * Ultra-fast single-pass lookup used inside OnPreDrawListener (120fps) to lock the
+     * inline Projects replacement 1:1 with the native Compose scroll without layout thrashing.
+     */
+    fun findSidebarSectionBounds(drawer: View?): SidebarSectionBounds? {
+        if (drawer == null || drawer.visibility != View.VISIBLE) return null
+        val nodes = collectNodes(drawer, maxNodes = 90)
+        if (nodes.isEmpty()) return null
+
+        var nbTop: Int? = null
+        var nbBottom: Int? = null
+        var allTop: Int? = null
+        var headerBottom = 0
+        var footerTop = Int.MAX_VALUE
+
+        for (n in nodes) {
+            val t = n.text
+            val d = n.contentDesc
+            if (t.equals("Gemini", ignoreCase = true) || d.equals("Search chats", ignoreCase = true) || d.equals("Close sidebar", ignoreCase = true)) {
+                if (n.bounds.bottom > headerBottom) headerBottom = n.bounds.bottom
+            } else if (d.equals("Settings", ignoreCase = true) || t.equals("Settings", ignoreCase = true) || t.equals("ULTRA", ignoreCase = true)) {
+                if (n.bounds.top < footerTop) footerTop = n.bounds.top
+            } else if (nbTop == null && (t.equals("Notebooks", ignoreCase = true) || t == "笔记本")) {
+                nbTop = n.bounds.top
+                nbBottom = n.bounds.bottom
+            } else if (allTop == null && (t.equals("All", ignoreCase = true) || t.equals("Chats", ignoreCase = true) || t.equals("Tasks", ignoreCase = true) || t == "全部")) {
+                allTop = n.bounds.top
+            }
+        }
+        return SidebarSectionBounds(nbTop, nbBottom, allTop, headerBottom, footerTop)
+    }
+
     fun performBundleAction(node: AccessibilityNodeInfo?, action: Int, args: Bundle? = null): Boolean {
         return runCatching { node?.performAction(action, args) == true }.getOrDefault(false)
     }

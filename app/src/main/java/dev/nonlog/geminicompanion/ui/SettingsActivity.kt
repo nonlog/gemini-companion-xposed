@@ -8,7 +8,10 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -19,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -27,13 +31,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -44,22 +51,74 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import dev.nonlog.geminicompanion.model.CompanionSettings
 import dev.nonlog.geminicompanion.model.ProjectStoreState
 import dev.nonlog.geminicompanion.model.QuotaSnapshot
 import dev.nonlog.geminicompanion.storage.CompanionBridge
+import dev.nonlog.geminicompanion.storage.WebDavSyncClient
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+
+private val GeminiLightColors = lightColorScheme(
+    primary = Color(0xFF0B57D0),
+    onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFFD3E3FD),
+    onPrimaryContainer = Color(0xFF041E49),
+    secondary = Color(0xFF00639B),
+    secondaryContainer = Color(0xFFC2E7FF),
+    onSecondaryContainer = Color(0xFF001D35),
+    background = Color(0xFFF8F9FA),
+    onBackground = Color(0xFF1F1F1F),
+    surface = Color(0xFFFFFFFF),
+    onSurface = Color(0xFF1F1F1F),
+    surfaceVariant = Color(0xFFF0F4F9),
+    onSurfaceVariant = Color(0xFF5F6368),
+    outline = Color(0xFFDDE3EA),
+    outlineVariant = Color(0xFFE8EAED),
+)
+
+private val GeminiDarkColors = darkColorScheme(
+    primary = Color(0xFFA8C7FA),
+    onPrimary = Color(0xFF062E6F),
+    primaryContainer = Color(0xFF004A77),
+    onPrimaryContainer = Color(0xFFC2E7FF),
+    secondary = Color(0xFF7CACF8),
+    secondaryContainer = Color(0xFF282A2C),
+    onSecondaryContainer = Color(0xFFE3E3E3),
+    background = Color(0xFF131314),
+    onBackground = Color(0xFFE3E3E3),
+    surface = Color(0xFF1E1F20),
+    onSurface = Color(0xFFE3E3E3),
+    surfaceVariant = Color(0xFF282A2C),
+    onSurfaceVariant = Color(0xFF9AA0A6),
+    outline = Color(0xFF444746),
+    outlineVariant = Color(0xFF2D2E30),
+)
 
 class SettingsActivity : ComponentActivity() {
+    private val syncExecutor = Executors.newSingleThreadExecutor()
+
     private var settings by mutableStateOf(CompanionSettings())
     private var projects by mutableStateOf(ProjectStoreState())
     private var quota by mutableStateOf<QuotaSnapshot?>(null)
     private var heartbeat by mutableStateOf(0L to "")
+
+    private var davUrl by mutableStateOf("")
+    private var davUser by mutableStateOf("")
+    private var davPass by mutableStateOf("")
+    private var davPath by mutableStateOf("gemini-projects.json")
+    private var davSyncing by mutableStateOf(false)
+    private var davStatusMsg by mutableStateOf("")
 
     private val importLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@registerForActivityResult
@@ -86,11 +145,15 @@ class SettingsActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         refreshAll()
         setContent {
             val dark = isSystemInDarkTheme()
-            MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
-                Surface(modifier = Modifier.fillMaxSize()) {
+            MaterialTheme(colorScheme = if (dark) GeminiDarkColors else GeminiLightColors) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background,
+                ) {
                     SettingsScreen()
                 }
             }
@@ -107,6 +170,10 @@ class SettingsActivity : ComponentActivity() {
         projects = CompanionBridge.loadProjects(this)
         quota = CompanionBridge.loadQuota(this)
         heartbeat = CompanionBridge.getHeartbeatStatus(this)
+        davUrl = settings.webdavUrl
+        davUser = settings.webdavUsername
+        davPass = settings.webdavPassword
+        davPath = settings.webdavPath.ifBlank { "gemini-projects.json" }
     }
 
     private fun updateSettings(transform: (CompanionSettings) -> CompanionSettings) {
@@ -115,146 +182,361 @@ class SettingsActivity : ComponentActivity() {
         CompanionBridge.saveSettings(this, next)
     }
 
+    private fun saveAndSyncWebDav() {
+        val cleanUrl = davUrl.trim()
+        val next = settings.copy(
+            webdavEnabled = cleanUrl.isNotEmpty(),
+            webdavUrl = cleanUrl,
+            webdavUsername = davUser.trim(),
+            webdavPassword = davPass,
+            webdavPath = davPath.trim().ifEmpty { "gemini-projects.json" },
+        )
+        settings = next
+        CompanionBridge.saveSettings(this, next)
+        if (!next.hasValidWebDav) {
+            davStatusMsg = "WebDAV disabled (Server URL is empty)"
+            return
+        }
+        davSyncing = true
+        davStatusMsg = "Syncing with WebDAV…"
+        syncExecutor.execute {
+            val res = WebDavSyncClient.sync(next, projects)
+            runOnUiThread {
+                davSyncing = false
+                if (res.ok && res.mergedState != null) {
+                    projects = res.mergedState
+                    CompanionBridge.saveProjects(this, res.mergedState)
+                    val stamped = next.copy(webdavLastSyncAt = System.currentTimeMillis())
+                    settings = stamped
+                    CompanionBridge.saveSettings(this, stamped)
+                    davStatusMsg = res.message
+                } else {
+                    davStatusMsg = "Error: ${res.message}"
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun GeminiSparkleLogo(modifier: Modifier = Modifier) {
+        Canvas(modifier = modifier) {
+            val w = size.width
+            val h = size.height
+            val cx = w / 2f
+            val cy = h / 2f
+            val path = Path().apply {
+                moveTo(cx, 0f)
+                cubicTo(cx, cy * 0.56f, w - cx * 0.56f, cy, w, cy)
+                cubicTo(w - cx * 0.56f, cy, cx, h - cy * 0.56f, cx, h)
+                cubicTo(cx, h - cy * 0.56f, cx * 0.56f, cy, 0f, cy)
+                cubicTo(cx * 0.56f, cy, cx, cy * 0.56f, cx, 0f)
+                close()
+            }
+            drawPath(
+                path = path,
+                brush = Brush.linearGradient(
+                    colors = listOf(Color(0xFF4285F4), Color(0xFF9B72CB), Color(0xFFD96570)),
+                    start = Offset(0f, 0f),
+                    end = Offset(w, h),
+                ),
+            )
+        }
+    }
+
+    @Composable
+    private fun GeminiSectionCard(
+        title: String,
+        content: @Composable () -> Unit,
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Medium,
+                    letterSpacing = 0.2.sp,
+                )
+                content()
+            }
+        }
+    }
+
     @Composable
     private fun SettingsScreen() {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(horizontal = 18.dp, vertical = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Text(
-                text = "Gemini Companion",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = "LSPosed module for Gemini Android (com.google.android.googlequicksearchbox)",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            // Module status card
-            val (hbTs, hbProc) = heartbeat
-            val active = hbTs > 0L
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (active) MaterialTheme.colorScheme.primaryContainer
-                    else MaterialTheme.colorScheme.surfaceVariant
-                ),
+            // Gemini-styled top hero header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = if (active) "Active in Gemini" else "Waiting for Gemini hook",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    val subtitle = if (active) {
-                        val fmt = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(hbTs))
-                        "Last heartbeat $fmt · $hbProc"
-                    } else {
-                        "Enable this module for Google App in LSPosed Manager, then force-stop & reopen Gemini."
-                    }
-                    Text(text = subtitle, style = MaterialTheme.typography.bodySmall)
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    GeminiSparkleLogo(modifier = Modifier.size(26.dp))
                 }
-            }
-
-            // Feature toggles
-            Card(shape = RoundedCornerShape(18.dp)) {
-                Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Features", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    ToggleRow("Master switch", "Enable all Gemini Companion overlays & hooks", settings.enabled) { v ->
-                        updateSettings { it.copy(enabled = v) }
-                    }
-                    ToggleRow("Sidebar Projects", "Organize conversations into colored folders inside Gemini sidebar", settings.projectsEnabled) { v ->
-                        updateSettings { it.copy(projectsEnabled = v) }
-                    }
-                    ToggleRow("5h / 7d Usage Quota Card", "Show compact usage bars beside the sidebar profile & settings gear", settings.quotaCardEnabled) { v ->
-                        updateSettings { it.copy(quotaCardEnabled = v) }
-                    }
-                    ToggleRow("Auto High Thinking (Chat only)", "Automatically switch manual models to High thinking in Chat mode (skips Task)", settings.autoHighEnabled) { v ->
-                        updateSettings { it.copy(autoHighEnabled = v) }
-                    }
-                    ToggleRow("Show Remaining %", "Display remaining quota instead of used percentage", settings.showRemainingMode) { v ->
-                        updateSettings { it.copy(showRemainingMode = v) }
-                    }
-                }
-            }
-
-            // Quota preview card
-            Card(shape = RoundedCornerShape(18.dp)) {
-                Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Latest Quota Snapshot", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    val snap = quota
-                    if (snap == null || !snap.hasData) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Text(
-                            text = "No quota cached yet. Open Gemini sidebar or Settings → Usage limits once to sync.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            text = "Gemini Companion",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onBackground,
                         )
+                        Surface(
+                            shape = RoundedCornerShape(99.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                        ) {
+                            Text(
+                                text = "v0.2.0",
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                    }
+                    val (hbTs, _) = heartbeat
+                    val subtitle = if (hbTs > 0L) {
+                        val fmt = SimpleDateFormat("HH:mm", Locale.US).format(Date(hbTs))
+                        "LSPosed active · synced $fmt"
                     } else {
-                        snap.fiveHour?.let { win ->
-                            val shown = if (settings.showRemainingMode) win.remainingPct else win.usedPct
-                            val label = if (settings.showRemainingMode) "$shown% left" else "$shown% used"
-                            Text("5-hour limit · $label", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            LinearProgressIndicator(progress = { shown / 100f }, modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(99.dp)))
-                            Text(win.formatReset(isWeekly = false), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        "LSPosed module for Gemini Android"
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // Features card
+            GeminiSectionCard(title = "Sidebar & Experience") {
+                ToggleRow(
+                    title = "Enable module",
+                    desc = "Master switch for all Gemini Companion features",
+                    checked = settings.enabled,
+                ) { v -> updateSettings { it.copy(enabled = v) } }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                ToggleRow(
+                    title = "Sidebar Projects",
+                    desc = "Organize chats into colored folders inside Gemini sidebar",
+                    checked = settings.projectsEnabled,
+                ) { v -> updateSettings { it.copy(projectsEnabled = v) } }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                ToggleRow(
+                    title = "Replace Notebooks with Projects",
+                    desc = "Seamlessly render Projects in place of the Notebooks section",
+                    checked = settings.replaceNotebooks,
+                ) { v -> updateSettings { it.copy(replaceNotebooks = v) } }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                ToggleRow(
+                    title = "5h / 7d Usage Quota Bar",
+                    desc = "Minimal borderless progress bars beside your profile",
+                    checked = settings.quotaCardEnabled,
+                ) { v -> updateSettings { it.copy(quotaCardEnabled = v) } }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                ToggleRow(
+                    title = "Auto High Thinking (Chat only)",
+                    desc = "Switch manual models to High thinking in Chat mode; skips Task",
+                    checked = settings.autoHighEnabled,
+                ) { v -> updateSettings { it.copy(autoHighEnabled = v) } }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                ToggleRow(
+                    title = "Show Remaining %",
+                    desc = "Display remaining quota instead of used percentage",
+                    checked = settings.showRemainingMode,
+                ) { v -> updateSettings { it.copy(showRemainingMode = v) } }
+            }
+
+            // WebDAV Sync card
+            GeminiSectionCard(title = "WebDAV Sync (Desktop ↔ Android)") {
+                Text(
+                    text = "Share the same gemini-projects.json file with the Chrome Gemini Companion userscript.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = davUrl,
+                    onValueChange = { davUrl = it },
+                    label = { Text("Server URL") },
+                    placeholder = { Text("https://dav.example.com/dav") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedTextField(
+                        value = davUser,
+                        onValueChange = { davUser = it },
+                        label = { Text("Username") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = davPass,
+                        onValueChange = { davPass = it },
+                        label = { Text("Password") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                OutlinedTextField(
+                    value = davPath,
+                    onValueChange = { davPath = it },
+                    label = { Text("Remote JSON Path") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                ToggleRow(
+                    title = "Auto-sync Projects",
+                    desc = "Merge with WebDAV automatically when opening sidebar or editing",
+                    checked = settings.webdavAutoSync,
+                ) { v -> updateSettings { it.copy(webdavAutoSync = v) } }
+
+                if (davStatusMsg.isNotBlank() || settings.webdavLastSyncAt > 0L) {
+                    val msg = davStatusMsg.ifBlank {
+                        val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(settings.webdavLastSyncAt))
+                        "Last synced $fmt"
+                    }
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (msg.startsWith("Error:")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    )
+                }
+
+                FilledTonalButton(
+                    onClick = { saveAndSyncWebDav() },
+                    enabled = !davSyncing,
+                    shape = RoundedCornerShape(99.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (davSyncing) "Syncing…" else "Save & Sync Now")
+                }
+            }
+
+            // Quota snapshot card
+            GeminiSectionCard(title = "Usage Quota Snapshot") {
+                val snap = quota
+                if (snap == null || !snap.hasData) {
+                    Text(
+                        text = "Open Gemini → Settings → Usage limits once to sync your live 5h & 7d quota.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    snap.fiveHour?.let { win ->
+                        val shown = if (settings.showRemainingMode) win.remainingPct else win.usedPct
+                        val label = if (settings.showRemainingMode) "$shown% left" else "$shown% used"
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("5-hour limit", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
                         }
-                        snap.weekly?.let { win ->
-                            val shown = if (settings.showRemainingMode) win.remainingPct else win.usedPct
-                            val label = if (settings.showRemainingMode) "$shown% left" else "$shown% used"
-                            Text("Weekly limit · $label", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            LinearProgressIndicator(progress = { shown / 100f }, modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(99.dp)))
-                            Text(win.formatReset(isWeekly = true), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        LinearProgressIndicator(
+                            progress = { shown / 100f },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(99.dp)),
+                        )
+                        Text(win.formatReset(isWeekly = false), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    snap.weekly?.let { win ->
+                        val shown = if (settings.showRemainingMode) win.remainingPct else win.usedPct
+                        val label = if (settings.showRemainingMode) "$shown% left" else "$shown% used"
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("Weekly limit", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
                         }
+                        LinearProgressIndicator(
+                            progress = { shown / 100f },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(99.dp)),
+                        )
+                        Text(win.formatReset(isWeekly = true), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
 
-            // Projects sync card (compatible with desktop userscript v1.4.1 JSON)
-            Card(shape = RoundedCornerShape(18.dp)) {
-                Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    val totalChats = projects.projects.sumOf { it.items.size }
-                    Text("Projects (${projects.projects.size} folders · $totalChats chats)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    for (p in projects.projects) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Box(
-                                modifier = Modifier
-                                    .size(10.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(android.graphics.Color.parseColor(p.color)))
-                            )
-                            Text(p.name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                            Text("${p.items.size}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+            // Projects local backup card
+            val totalChats = projects.projects.sumOf { it.items.size }
+            GeminiSectionCard(title = "Projects (${projects.projects.size} folders · $totalChats chats)") {
+                for (p in projects.projects) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(Color(android.graphics.Color.parseColor(p.color))),
+                        )
+                        Text(p.name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                        Text("${p.items.size}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(
-                            onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("Import JSON")
-                        }
-                        OutlinedButton(
-                            onClick = { exportLauncher.launch("gemini-projects-android.json") },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text("Export JSON")
-                        }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) },
+                        shape = RoundedCornerShape(99.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Import JSON")
                     }
                     OutlinedButton(
-                        onClick = {
-                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("Gemini Projects", projects.toJsonString(2)))
-                            Toast.makeText(this@SettingsActivity, "Copied JSON to clipboard", Toast.LENGTH_SHORT).show()
-                        },
-                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { exportLauncher.launch("gemini-projects.json") },
+                        shape = RoundedCornerShape(99.dp),
+                        modifier = Modifier.weight(1f),
                     ) {
-                        Text("Copy Projects JSON (Web Userscript Compatible)")
+                        Text("Export JSON")
                     }
+                }
+                OutlinedButton(
+                    onClick = {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("Gemini Projects", projects.toJsonString(2)))
+                        Toast.makeText(this@SettingsActivity, "Copied JSON to clipboard", Toast.LENGTH_SHORT).show()
+                    },
+                    shape = RoundedCornerShape(99.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Copy Projects JSON")
                 }
             }
 
@@ -264,12 +546,16 @@ class SettingsActivity : ComponentActivity() {
                         ?: Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://gemini.google.com/app"))
                     startActivity(launch)
                 },
-                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(99.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp),
             ) {
-                Text("Open Gemini")
+                Text("Open Gemini", fontWeight = FontWeight.Medium)
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(12.dp))
         }
     }
 
@@ -278,13 +564,20 @@ class SettingsActivity : ComponentActivity() {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                 Text(desc, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Switch(checked = checked, onCheckedChange = onChange)
+            Switch(
+                checked = checked,
+                onCheckedChange = onChange,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                    checkedTrackColor = MaterialTheme.colorScheme.primary,
+                ),
+            )
         }
     }
 }

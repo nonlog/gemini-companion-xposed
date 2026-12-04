@@ -14,7 +14,10 @@ class GeminiOverlayController(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var settings: CompanionSettings = CompanionSettings()
-    private val projectsOverlay = SidebarProjectsOverlay(activity)
+    private val projectsOverlay = SidebarProjectsOverlay(activity, mainHandler) { updated ->
+        settings = updated
+        scheduleSync(delayMs = 50L)
+    }
     private val quotaOverlay = QuotaCardOverlay(activity, mainHandler) { updated ->
         settings = updated
         scheduleSync(delayMs = 50L)
@@ -25,6 +28,15 @@ class GeminiOverlayController(
     private var destroyed = false
     private var syncPending = false
     private var lastDrawerOpen: Boolean? = null
+    private var activePreDrawDrawer: ViewGroup? = null
+
+    private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
+        val d = activePreDrawDrawer
+        if (!destroyed && d != null && lastDrawerOpen == true && settings.enabled && settings.replaceNotebooks) {
+            projectsOverlay.syncScrollFrame(d, settings)
+        }
+        true
+    }
 
     private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
         scheduleSync(delayMs = 140L)
@@ -59,11 +71,25 @@ class GeminiOverlayController(
     fun detach() {
         destroyed = true
         mainHandler.removeCallbacks(syncRunnable)
+        detachPreDrawListener()
         runCatching {
             activity.window?.decorView?.viewTreeObserver?.removeOnGlobalLayoutListener(layoutListener)
         }
         quotaOverlay.hide()
         projectsOverlay.hide()
+    }
+
+    private fun attachPreDrawListener(drawer: ViewGroup) {
+        if (activePreDrawDrawer === drawer) return
+        detachPreDrawListener()
+        activePreDrawDrawer = drawer
+        runCatching { drawer.viewTreeObserver?.addOnPreDrawListener(preDrawListener) }
+    }
+
+    private fun detachPreDrawListener() {
+        val prev = activePreDrawDrawer ?: return
+        activePreDrawDrawer = null
+        runCatching { prev.viewTreeObserver?.removeOnPreDrawListener(preDrawListener) }
     }
 
     private fun scheduleSync(delayMs: Long) {
@@ -80,7 +106,6 @@ class GeminiOverlayController(
             return
         }
 
-        // 1. Check sidebar drawer container (verified stable ID on Google App 17.80)
         val drawer = UiNodeInspector.findViewByResourceName(
             decor,
             "assistant_robin_side_nav_host_drawer_container",
@@ -92,7 +117,6 @@ class GeminiOverlayController(
             emptyList()
         }
 
-        // Drawer is considered genuinely open when Close sidebar / Settings / Adam are visible inside it
         val drawerOpen = drawer != null && drawerNodes.any {
             it.contentDesc.equals("Close sidebar", ignoreCase = true) ||
                 it.contentDesc.equals("Settings", ignoreCase = true) ||
@@ -109,17 +133,16 @@ class GeminiOverlayController(
         }
 
         if (drawer != null && drawerOpen) {
-            quotaOverlay.attachOrUpdate(drawer, settings, drawerVisible = true)
+            attachPreDrawListener(drawer)
+            quotaOverlay.attachOrUpdate(drawer, drawerNodes, settings, drawerVisible = true)
             projectsOverlay.attachOrUpdate(drawer, drawerNodes, settings, drawerVisible = true)
         } else {
+            detachPreDrawListener()
             quotaOverlay.hide()
             projectsOverlay.hide()
 
-            // 2. If user opened native Settings -> Usage limits, capture live 5h/7d values automatically
-            val allNodes = UiNodeInspector.collectNodes(decor, maxNodes = 160)
+            val allNodes = UiNodeInspector.collectNodes(decor, maxNodes = 180)
             quotaOverlay.onNativeUsageNodesObserved(allNodes)
-
-            // 3. Auto High thinking level in Chat mode
             autoHighController.maybeEnsureHigh(decor, settings, drawerVisible = false)
         }
     }

@@ -1,8 +1,6 @@
 package dev.nonlog.geminicompanion.xposed
 
 import android.app.Activity
-import android.app.AlertDialog
-import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -13,47 +11,48 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.CookieManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.TextView
 import dev.nonlog.geminicompanion.model.CompanionSettings
 import dev.nonlog.geminicompanion.model.QuotaParser
 import dev.nonlog.geminicompanion.model.QuotaSnapshot
 import dev.nonlog.geminicompanion.model.QuotaWindow
 import dev.nonlog.geminicompanion.storage.CompanionBridge
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 class QuotaCardOverlay(
     private val activity: Activity,
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
     private val onSettingsChanged: (CompanionSettings) -> Unit,
 ) {
-    private val executor = Executors.newSingleThreadExecutor()
-    private val refreshInFlight = AtomicBoolean(false)
-
     private var badgeContainer: LinearLayout? = null
     private var row5hBar: View? = null
     private var row5hVal: TextView? = null
     private var rowWkBar: View? = null
     private var rowWkVal: TextView? = null
     private var latestQuota: QuotaSnapshot? = null
-    private var lastGraphqlAttemptAt = 0L
+    private var lastDrawerNodes: List<UiNodeSnapshot> = emptyList()
 
     fun loadInitial() {
-        latestQuota = CompanionBridge.loadQuota(activity)
+        val cached = CompanionBridge.loadQuota(activity)
+        // Discard polluted TIER0 0%/0% cache from older WebView CookieManager GraphQL fetches
+        latestQuota = if (cached != null && isPollutedTier0(cached)) null else cached
+    }
+
+    private fun isPollutedTier0(snap: QuotaSnapshot): Boolean {
+        val isTier0 = snap.tier.equals("TIER0", ignoreCase = true)
+        val allZero = (snap.fiveHour?.usedPct ?: 0) == 0 && (snap.weekly?.usedPct ?: 0) == 0
+        return isTier0 && allZero
     }
 
     fun onNativeUsageNodesObserved(nodes: List<UiNodeSnapshot>) {
         val lines = nodes.mapNotNull { it.text.takeIf { s -> s.isNotBlank() } }
         val parsed = QuotaParser.parseNativeUsageLines(lines) ?: return
+        if (isPollutedTier0(parsed)) return
+
         val prev = latestQuota
         val changed = prev == null ||
+            prev.tier != parsed.tier ||
             prev.fiveHour?.usedPct != parsed.fiveHour?.usedPct ||
             prev.weekly?.usedPct != parsed.weekly?.usedPct ||
             prev.fiveHour?.resetLabel != parsed.fiveHour?.resetLabel ||
@@ -61,30 +60,33 @@ class QuotaCardOverlay(
         if (changed) {
             latestQuota = parsed
             CompanionBridge.saveQuota(activity, parsed)
+            android.util.Log.i(
+                "GeminiCompanion",
+                "Captured native quota: tier=${parsed.tier} 5h=${parsed.fiveHour?.usedPct}% 7d=${parsed.weekly?.usedPct}%",
+            )
             renderBadge(CompanionBridge.loadSettings(activity))
         }
     }
 
-    fun attachOrUpdate(drawerContainer: ViewGroup, settings: CompanionSettings, drawerVisible: Boolean) {
+    fun attachOrUpdate(
+        drawerContainer: ViewGroup,
+        drawerNodes: List<UiNodeSnapshot>,
+        settings: CompanionSettings,
+        drawerVisible: Boolean,
+    ) {
+        lastDrawerNodes = drawerNodes
         if (!settings.enabled || !settings.quotaCardEnabled || !drawerVisible) {
             badgeContainer?.visibility = View.GONE
             return
         }
 
         val badge = ensureBadgeView(drawerContainer)
-        val wasVisible = badge.visibility == View.VISIBLE
-        if (!wasVisible) {
+        positionBadgeBetweenProfileAndSettings(badge, drawerContainer, drawerNodes)
+        if (badge.visibility != View.VISIBLE) {
             badge.visibility = View.VISIBLE
             badge.bringToFront()
         }
         renderBadge(settings)
-
-        val now = System.currentTimeMillis()
-        val stale = latestQuota == null || (now - (latestQuota?.fetchedAtMs ?: 0L)) > 60_000L
-        if (stale && now - lastGraphqlAttemptAt > 45_000L) {
-            lastGraphqlAttemptAt = now
-            refreshQuotaFromGraphql(force = false)
-        }
     }
 
     fun hide() {
@@ -100,6 +102,77 @@ class QuotaCardOverlay(
         return mask == Configuration.UI_MODE_NIGHT_YES
     }
 
+    /**
+     * Dynamically centers the borderless 5h/7d bar strictly between the right edge of
+     * the profile name/tier ("Adam" / "ULTRA") and the left edge of the Settings gear,
+     * vertically aligned with the profile text and completely clear of the gesture bar.
+     */
+    private fun positionBadgeBetweenProfileAndSettings(
+        badge: LinearLayout,
+        drawerContainer: ViewGroup,
+        drawerNodes: List<UiNodeSnapshot>,
+    ) {
+        val containerLoc = IntArray(2)
+        drawerContainer.getLocationOnScreen(containerLoc)
+        val drawerTop = containerLoc[1]
+        val drawerLeft = containerLoc[0]
+        val drawerH = drawerContainer.height
+        val drawerW = drawerContainer.width
+        if (drawerH <= 0 || drawerW <= 0) return
+
+        val settingsNode = drawerNodes.firstOrNull {
+            it.contentDesc.equals("Settings", ignoreCase = true) || it.text.equals("Settings", ignoreCase = true)
+        }
+        val footerTopCutoff = (settingsNode?.bounds?.top ?: (drawerTop + drawerH - dp(96f))) - dp(28f)
+        val profileRightNodes = drawerNodes.filter { n ->
+            n.bounds.top >= footerTopCutoff &&
+                n.bounds.right < (settingsNode?.bounds?.left ?: (drawerLeft + drawerW - dp(80f))) - dp(20f) &&
+                n.text.isNotBlank() &&
+                !n.text.equals("5h") && !n.text.equals("7d") && !n.text.endsWith("%")
+        }
+
+        val profileRight = profileRightNodes.maxOfOrNull { it.bounds.right }
+            ?: (drawerLeft + dp(150f))
+        val settingsLeft = settingsNode?.bounds?.left
+            ?: (drawerLeft + drawerW - dp(68f))
+
+        val centerYScreen = when {
+            settingsNode != null -> settingsNode.bounds.centerY()
+            profileRightNodes.isNotEmpty() -> {
+                val minT = profileRightNodes.minOf { it.bounds.top }
+                val maxB = profileRightNodes.maxOf { it.bounds.bottom }
+                (minT + maxB) / 2
+            }
+            else -> drawerTop + drawerH - dp(44f)
+        }
+
+        val gapWidth = (settingsLeft - profileRight).coerceAtLeast(dp(90f))
+        val badgeW = badge.measuredWidth.takeIf { it > 0 } ?: dp(112f)
+        val badgeH = badge.measuredHeight.takeIf { it > 0 } ?: dp(34f)
+
+        val targetLeft = ((profileRight - drawerLeft) + (gapWidth - badgeW) / 2)
+            .coerceAtLeast(profileRight - drawerLeft + dp(10f))
+        val targetTop = (centerYScreen - drawerTop - badgeH / 2)
+            .coerceIn(dp(120f), drawerH - badgeH - dp(22f))
+
+        val lp = (badge.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
+            )
+        if (lp.gravity != (Gravity.TOP or Gravity.START) ||
+            kotlin.math.abs(lp.marginStart - targetLeft) > 2 ||
+            kotlin.math.abs(lp.topMargin - targetTop) > 2
+        ) {
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.marginStart = targetLeft
+            lp.topMargin = targetTop
+            lp.bottomMargin = 0
+            badge.layoutParams = lp
+        }
+    }
+
     private fun ensureBadgeView(drawerContainer: ViewGroup): LinearLayout {
         badgeContainer?.let { existing ->
             if (existing.parent !== drawerContainer) {
@@ -110,22 +183,19 @@ class QuotaCardOverlay(
         }
 
         val dark = isDarkTheme()
-        val textColor = if (dark) Color.parseColor("#C4C7C5") else Color.parseColor("#5F6368")
-        val trackColor = if (dark) Color.parseColor("#2E3136") else Color.parseColor("#E0E3E7")
-        val bgColor = if (dark) Color.parseColor("#CC1E1F22") else Color.parseColor("#E6F3F6FC")
+        val textColor = if (dark) Color.parseColor("#9AA0A6") else Color.parseColor("#5F6368")
+        val trackColor = if (dark) Color.parseColor("#333537") else Color.parseColor("#DCE2EA")
 
+        // Completely flat, transparent, borderless, shadowless — matches Gemini Web desktop footer
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
-            background = GradientDrawable().apply {
-                setColor(bgColor)
-                cornerRadius = dp(12f).toFloat()
-            }
-            elevation = dp(4f).toFloat()
+            setPadding(dp(4f), dp(2f), dp(4f), dp(2f))
+            background = null
+            elevation = 0f
             isClickable = true
             isFocusable = true
-            setOnClickListener { showQuotaDialog() }
+            setOnClickListener { showQuotaBottomSheet() }
         }
 
         fun buildRow(prefix: String, accentHex: String, topMarginDp: Float = 0f): Triple<LinearLayout, View, TextView> {
@@ -141,14 +211,14 @@ class QuotaCardOverlay(
             }
             val lbl = TextView(activity).apply {
                 text = prefix
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 setTextColor(textColor)
-                layoutParams = LinearLayout.LayoutParams(dp(22f), ViewGroup.LayoutParams.WRAP_CONTENT)
+                layoutParams = LinearLayout.LayoutParams(dp(18f), ViewGroup.LayoutParams.WRAP_CONTENT)
             }
             val track = FrameLayout(activity).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(58f), dp(4f)).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(48f), dp(3.5f)).apply {
                     marginStart = dp(4f)
-                    marginEnd = dp(6f)
+                    marginEnd = dp(5f)
                 }
                 background = GradientDrawable().apply {
                     setColor(trackColor)
@@ -166,11 +236,11 @@ class QuotaCardOverlay(
 
             val pctTv = TextView(activity).apply {
                 text = "--%"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 setTextColor(textColor)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 gravity = Gravity.END
-                layoutParams = LinearLayout.LayoutParams(dp(34f), ViewGroup.LayoutParams.WRAP_CONTENT)
+                layoutParams = LinearLayout.LayoutParams(dp(30f), ViewGroup.LayoutParams.WRAP_CONTENT)
             }
 
             row.addView(lbl)
@@ -185,16 +255,11 @@ class QuotaCardOverlay(
         card.addView(r5h)
         card.addView(rWk)
 
-        // Mount in the bottom-center gap between "Adam ULTRA" (left) and "Settings" gear (right)
-        val lp = FrameLayout.LayoutParams(
+        card.layoutParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-        ).apply {
-            bottomMargin = dp(18f)
-            marginStart = dp(24f)
-        }
-        card.layoutParams = lp
+            Gravity.TOP or Gravity.START,
+        )
         drawerContainer.addView(card)
 
         badgeContainer = card
@@ -216,13 +281,15 @@ class QuotaCardOverlay(
     private fun renderBadge(settings: CompanionSettings) {
         val snap = latestQuota
         val dark = isDarkTheme()
-        val trackWidthPx = dp(58f)
+        val trackWidthPx = dp(48f)
 
         fun updateRow(win: QuotaWindow?, fill: View?, tv: TextView?, defaultHex: String) {
             if (fill == null || tv == null) return
             if (win == null) {
-                tv.text = "--%"
-                fill.layoutParams = fill.layoutParams.apply { width = 0 }
+                if (tv.text?.toString() != "--%") tv.text = "--%"
+                if (fill.layoutParams.width != 0) {
+                    fill.layoutParams = fill.layoutParams.apply { width = 0 }
+                }
                 return
             }
             val shown = if (settings.showRemainingMode) win.remainingPct else win.usedPct
@@ -241,117 +308,163 @@ class QuotaCardOverlay(
         updateRow(snap?.weekly, rowWkBar, rowWkVal, if (dark) "#7CACF8" else "#4C8DF6")
     }
 
-    fun refreshQuotaFromGraphql(force: Boolean) {
-        if (!refreshInFlight.compareAndSet(false, true)) return
-        executor.execute {
-            try {
-                val cookie = runCatching {
-                    CookieManager.getInstance().getCookie("https://gemini.google.com")
-                }.getOrNull().orEmpty()
-                if (cookie.isBlank()) return@execute
-
-                val signatures = listOf(
-                    "2/dWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g=",
-                    "2/eV2urSc0npZclHCYNGf6nOVD14WHCs52VfsJoHiZgEs=",
-                )
-                val vars = """{"g1Request":{"entrypoints":["GEMINI_USAGE_SETTINGS_UPGRADE_BANNER"]},"workspaceRequest":{"recommendationsForSurfaceRequests":[]}}"""
-
-                for (sig in signatures) {
-                    val urlStr = "https://gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery" +
-                        "?query_signature=${URLEncoder.encode(sig, "UTF-8")}" +
-                        "&variables=${URLEncoder.encode(vars, "UTF-8")}"
-                    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                        requestMethod = "GET"
-                        connectTimeout = 8000
-                        readTimeout = 8000
-                        setRequestProperty("Cookie", cookie)
-                        setRequestProperty("Accept", "application/json")
-                        setRequestProperty("Referer", "https://gemini.google.com/usage")
-                    }
-                    try {
-                        if (conn.responseCode == 200) {
-                            val body = conn.inputStream.bufferedReader().use { it.readText() }
-                            val parsed = QuotaParser.parseGraphqlResponse(body)
-                            if (parsed != null && parsed.hasData) {
-                                latestQuota = parsed
-                                CompanionBridge.saveQuota(activity, parsed)
-                                mainHandler.post { renderBadge(CompanionBridge.loadSettings(activity)) }
-                                return@execute
-                            }
-                        }
-                    } finally {
-                        conn.disconnect()
-                    }
-                }
-            } catch (_: Throwable) {
-                // Keep cached / native-captured quota
-            } finally {
-                refreshInFlight.set(false)
-            }
-        }
-    }
-
-    private fun showQuotaDialog() {
+    private fun showQuotaBottomSheet() {
         val settings = CompanionBridge.loadSettings(activity)
-        val snap = latestQuota ?: CompanionBridge.loadQuota(activity)
+        val snap = latestQuota ?: CompanionBridge.loadQuota(activity)?.takeUnless { isPollutedTier0(it) }
         latestQuota = snap
 
-        val container = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20f), dp(14f), dp(20f), dp(8f))
-        }
+        val tierLabel = snap?.tier?.takeIf { it.isNotBlank() && !it.equals("TIER0", ignoreCase = true) }
+        val subtitle = tierLabel?.let { "Plan · $it" } ?: "Open Settings → Usage limits to sync live values"
 
-        fun addMetricBlock(title: String, win: QuotaWindow?, isWeekly: Boolean) {
-            val head = TextView(activity).apply {
-                val pctText = if (win == null) "Unavailable"
-                else if (settings.showRemainingMode) "${win.remainingPct}% left (${win.usedPct}% used)"
-                else "${win.usedPct}% used (${win.remainingPct}% left)"
-                text = "$title · $pctText"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                typeface = Typeface.DEFAULT_BOLD
-            }
-            val bar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
-                max = 100
-                progress = if (win == null) 0 else if (settings.showRemainingMode) win.remainingPct else win.usedPct
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(10f)).apply {
-                    topMargin = dp(4f)
-                    bottomMargin = dp(4f)
+        GeminiSheetHelper.showBottomSheet(activity, "Usage limits", subtitle) { dialog, body, p ->
+            fun addMetricCard(title: String, win: QuotaWindow?, isWeekly: Boolean, accentHex: String) {
+                val card = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+                    background = GradientDrawable().apply {
+                        setColor(p.surfaceContainer)
+                        cornerRadius = dp(18f).toFloat()
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = dp(10f) }
                 }
-            }
-            val sub = TextView(activity).apply {
-                text = win?.formatReset(isWeekly = isWeekly) ?: "Open Settings → Usage limits once to sync"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                alpha = 0.75f
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(12f)
+
+                val topRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
                 }
+                topRow.addView(TextView(activity).apply {
+                    text = title
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setTextColor(p.textPrimary)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                val pctStr = when {
+                    win == null -> "--"
+                    settings.showRemainingMode -> "${win.remainingPct}% left"
+                    else -> "${win.usedPct}% used"
+                }
+                topRow.addView(TextView(activity).apply {
+                    text = pctStr
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setTextColor(p.primary)
+                })
+                card.addView(topRow)
+
+                // Rounded M3 progress track
+                val track = FrameLayout(activity).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        dp(6f),
+                    ).apply {
+                        topMargin = dp(10f)
+                        bottomMargin = dp(8f)
+                    }
+                    background = GradientDrawable().apply {
+                        setColor(p.outline)
+                        cornerRadius = dp(99f).toFloat()
+                    }
+                }
+                val pct = if (win == null) 0 else if (settings.showRemainingMode) win.remainingPct else win.usedPct
+                val barRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                }
+                if (pct > 0) {
+                    barRow.addView(View(activity).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, pct.toFloat())
+                        background = GradientDrawable().apply {
+                            setColor(severityColor(win?.usedPct ?: 0, p.dark, accentHex))
+                            cornerRadius = dp(99f).toFloat()
+                        }
+                    })
+                }
+                if (pct < 100) {
+                    barRow.addView(View(activity).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, (100 - pct).toFloat())
+                    })
+                }
+                track.addView(barRow)
+                card.addView(track)
+
+                card.addView(TextView(activity).apply {
+                    text = win?.formatReset(isWeekly = isWeekly) ?: "Tap 'Open Usage limits' below to sync"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(p.textSecondary)
+                })
+
+                body.addView(card)
             }
-            container.addView(head)
-            container.addView(bar)
-            container.addView(sub)
-        }
 
-        addMetricBlock("5-hour limit", snap?.fiveHour, false)
-        addMetricBlock("Weekly limit", snap?.weekly, true)
+            addMetricCard("5-hour limit", snap?.fiveHour, false, if (p.dark) "#A8C7FA" else "#0B57D0")
+            addMetricCard("Weekly limit", snap?.weekly, true, if (p.dark) "#7CACF8" else "#4C8DF6")
 
-        val autoHighLabel = if (settings.autoHighEnabled) "Auto High: ON" else "Auto High: OFF"
-        val modeLabel = if (settings.showRemainingMode) "Switch to Used %" else "Switch to Left %"
-
-        AlertDialog.Builder(activity)
-            .setTitle("Usage limits${snap?.tier?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()}")
-            .setView(container)
-            .setPositiveButton("Refresh") { _, _ -> refreshQuotaFromGraphql(force = true) }
-            .setNeutralButton(autoHighLabel) { _, _ ->
-                val next = settings.copy(autoHighEnabled = !settings.autoHighEnabled)
-                CompanionBridge.saveSettings(activity, next)
-                onSettingsChanged(next)
+            // Quick toggles row
+            val toggleRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(4f); bottomMargin = dp(10f) }
             }
-            .setNegativeButton(modeLabel) { _, _ ->
+            val modeBtn = GeminiSheetHelper.makePillButton(
+                activity,
+                if (settings.showRemainingMode) "Mode: Left %" else "Mode: Used %",
+                p,
+            ) {
                 val next = settings.copy(showRemainingMode = !settings.showRemainingMode)
                 CompanionBridge.saveSettings(activity, next)
                 onSettingsChanged(next)
                 renderBadge(next)
+                dialog.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8f)
+                }
             }
-            .show()
+            val autoHighBtn = GeminiSheetHelper.makePillButton(
+                activity,
+                if (settings.autoHighEnabled) "Auto High: ON" else "Auto High: OFF",
+                p,
+                primary = settings.autoHighEnabled,
+            ) {
+                val next = settings.copy(autoHighEnabled = !settings.autoHighEnabled)
+                CompanionBridge.saveSettings(activity, next)
+                onSettingsChanged(next)
+                dialog.dismiss()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            toggleRow.addView(modeBtn)
+            toggleRow.addView(autoHighBtn)
+            body.addView(toggleRow)
+
+            // Sync via native Settings -> Usage limits
+            val syncBtn = GeminiSheetHelper.makePillButton(
+                activity,
+                "Open Settings to sync live quota",
+                p,
+                primary = true,
+            ) {
+                dialog.dismiss()
+                val settingsNode = lastDrawerNodes.firstOrNull {
+                    it.contentDesc.equals("Settings", ignoreCase = true) || it.text.equals("Settings", ignoreCase = true)
+                }
+                settingsNode?.performClick()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                )
+            }
+            body.addView(syncBtn)
+        }
     }
 }
