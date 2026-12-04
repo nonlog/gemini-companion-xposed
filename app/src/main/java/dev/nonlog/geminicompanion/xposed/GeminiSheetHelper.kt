@@ -568,4 +568,89 @@ object GeminiSheetHelper {
             })
         }
     }
+
+    fun makeCheckableSheetRow(
+        activity: Activity,
+        label: String,
+        p: Palette,
+        icon: Drawable? = null,
+        checkIcon: Drawable? = null,
+        initiallyChecked: Boolean = false,
+        onToggle: (Boolean) -> Unit,
+    ): LinearLayout = LinearLayout(activity).apply {
+        var checked = initiallyChecked
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(activity, 56f)
+        setPadding(dp(activity, 24f), dp(activity, 14f), dp(activity, 24f), dp(activity, 14f))
+
+        val shape = GradientDrawable().apply {
+            setColor(if (checked) p.surfaceContainer else Color.TRANSPARENT)
+            cornerRadius = dp(activity, 4f).toFloat()
+        }
+        background = withRipple(shape, p.ripple)
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        isClickable = true
+        isFocusable = true
+
+        val leadIv = if (icon != null) {
+            ImageView(activity).apply {
+                setImageDrawable(icon)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(activity, 24f), dp(activity, 24f)).apply {
+                    marginEnd = dp(activity, 16f)
+                }
+            }.also { addView(it) }
+        } else {
+            null
+        }
+
+        val titleTv = TextView(activity).apply {
+            text = label
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        addView(titleTv)
+
+        val trailingCheckView: android.view.View = if (checkIcon != null) {
+            ImageView(activity).apply {
+                checkIcon.setTint(p.primary)
+                setImageDrawable(checkIcon)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(activity, 22f), dp(activity, 22f)).apply {
+                    marginStart = dp(activity, 12f)
+                }
+            }
+        } else {
+            TextView(activity).apply {
+                text = "✓"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setTextColor(p.primary)
+                typeface = Typeface.create("google-sans-medium", Typeface.NORMAL)
+                setPadding(dp(activity, 12f), 0, 0, 0)
+            }
+        }
+        addView(trailingCheckView)
+
+        fun applyVisualState() {
+            val fgColor = if (checked) p.primary else p.textPrimary
+            shape.setColor(if (checked) p.surfaceContainer else Color.TRANSPARENT)
+            leadIv?.drawable?.setTint(fgColor)
+            titleTv.setTextColor(fgColor)
+            titleTv.typeface = Typeface.create(if (checked) "google-sans-medium" else "google-sans", Typeface.NORMAL)
+            trailingCheckView.visibility = if (checked) android.view.View.VISIBLE else android.view.View.INVISIBLE
+        }
+        applyVisualState()
+
+        setOnClickListener {
+            checked = !checked
+            applyVisualState()
+            onToggle(checked)
+        }
+    }
 }

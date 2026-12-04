@@ -104,6 +104,11 @@ object NativeRobinHooks {
     val knownThreadsByTitle = ConcurrentHashMap<String, KnownThread>()
     private val syntheticChatTargets = ConcurrentHashMap<String, SyntheticChatTarget>()
     private val customProjectDrawableById = ConcurrentHashMap<String, Int>()
+    private val composePainterIconCache = ConcurrentHashMap<Int, Any>()
+    @Volatile
+    private var isComposePainterIconHookActive: Boolean = false
+    @Volatile
+    private var lastMoveSheetRequestMs: Long = 0L
     private val autoHighSwitchedScopes: MutableSet<String> = Collections.synchronizedSet(HashSet())
     private val originalCkuyMap: MutableMap<Any, Any> = Collections.synchronizedMap(WeakHashMap())
     private val usageLimitsVmByActivity: MutableMap<Activity, Any> = Collections.synchronizedMap(WeakHashMap())
@@ -665,10 +670,13 @@ object NativeRobinHooks {
                                 ProjectStoreState.normalizeConvId(it.convId) == activeConvId
                             }
                             val gtakId = "gxu_proj_${proj.id}"
-                            appContext?.let { hCtx ->
-                                val customDrawableId = ProjectIconCatalog.resolveHostDrawableId(hCtx, proj.icon, proj.iconId)
-                                if (customDrawableId != 0) {
-                                    customProjectDrawableById[gtakId] = customDrawableId
+                            val iconSpec = ProjectIconCatalog.specFor(proj.icon, proj.iconId)
+                            if (isComposePainterIconHookActive) {
+                                customProjectDrawableById[gtakId] = iconSpec.syntheticResId
+                            } else {
+                                appContext?.let { hCtx ->
+                                    val fallbackId = ProjectIconCatalog.resolveFallbackHostFolderId(hCtx)
+                                    if (fallbackId != 0) customProjectDrawableById[gtakId] = fallbackId
                                 }
                             }
                             val gtak = buildGtak(gtakId, label, proj.iconId.coerceIn(1, 19))
@@ -894,7 +902,71 @@ object NativeRobinHooks {
                     chain.proceed()
                 }
 
-            // 5. Hook clbu.<init>(hvzl, ckuv, int, hvzl, boolean, epag, int) -> Override any of the 36 Google Lumi/Symbols 24dp drawables per project!
+            // 5. Hook clbu.<init> + bmdv.<init> -> Render all 63 deduplicated 960x960 vector icons natively via Compose PainterIcon (`blvy`)!
+            runCatching {
+                val bmdvClass = Class.forName("bmdv", false, cl)
+                val blvzClass = Class.forName("blvz", false, cl)
+                val blvyClass = Class.forName("blvy", false, cl)
+                val iojClass = Class.forName("ioj", false, cl)
+                val ityClass = Class.forName("ity", false, cl)
+
+                val blvzFieldA = blvzClass.getDeclaredField("a").apply { isAccessible = true }
+                val bmdvFieldK = bmdvClass.getDeclaredField("k").apply { isAccessible = true }
+                val bmdvFieldL = bmdvClass.getDeclaredField("l").apply { isAccessible = true }
+                val iojCtor = iojClass.getDeclaredConstructor(android.graphics.Bitmap::class.java).apply { isAccessible = true }
+                val ityCtor = ityClass.declaredConstructors.first {
+                    it.parameterCount == 2 && it.parameterTypes[1] == Long::class.javaPrimitiveType
+                }.apply { isAccessible = true }
+                val ityFilterField = runCatching { ityClass.getDeclaredField("a").apply { isAccessible = true } }.getOrNull()
+                val blvyCtor = blvyClass.declaredConstructors.first {
+                    it.parameterCount == 3 &&
+                        it.parameterTypes[1] == String::class.java &&
+                        it.parameterTypes[2] == Boolean::class.javaPrimitiveType
+                }.apply { isAccessible = true }
+
+                fun buildComposePainterIcon(syntheticResId: Int): Any? {
+                    composePainterIconCache[syntheticResId]?.let { return it }
+                    val spec = ProjectIconCatalog.specForSyntheticResId(syntheticResId) ?: return null
+                    val density = appContext?.resources?.displayMetrics?.density ?: 4f
+                    val px = (24f * density).roundToInt().coerceIn(48, 144)
+                    val bmp = ProjectIconCatalog.getOrRenderMaskBitmap(spec, px)
+                    val imageBitmap = iojCtor.newInstance(bmp)
+                    val packedSize = (px.toLong() shl 32) or (px.toLong() and 0xFFFFFFFFL)
+                    val bitmapPainter = ityCtor.newInstance(imageBitmap, packedSize)
+                    runCatching { ityFilterField?.setInt(bitmapPainter, 2) }
+                    val painterIcon = blvyCtor.newInstance(bitmapPainter, null, true)
+                    composePainterIconCache[syntheticResId] = painterIcon
+                    return painterIcon
+                }
+
+                val bmdvCtor = bmdvClass.declaredConstructors.first { it.parameterCount >= 15 }.apply { isAccessible = true }
+                module.hook(bmdvCtor)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val res = chain.proceed()
+                        runCatching {
+                            val thisObj = chain.thisObject ?: return@runCatching
+                            val kVal = bmdvFieldK.get(thisObj) ?: return@runCatching
+                            if (kVal.javaClass == blvzClass) {
+                                val resId = blvzFieldA.getInt(kVal)
+                                if (resId <= ProjectIconCatalog.SYNTHETIC_BASE_ID) {
+                                    val painterIcon = buildComposePainterIcon(resId)
+                                    if (painterIcon != null) {
+                                        bmdvFieldK.set(thisObj, painterIcon)
+                                        bmdvFieldL.set(thisObj, painterIcon)
+                                    }
+                                }
+                            }
+                        }
+                        res
+                    }
+                isComposePainterIconHookActive = true
+                xlog(Log.INFO, "Installed bmdv Compose PainterIcon vector hook (63 icons)")
+            }.onFailure { t ->
+                isComposePainterIconHookActive = false
+                xlog(Log.WARN, "bmdv PainterIcon hook skipped, falling back to host folder drawable: ${t.message}")
+            }
+
             runCatching {
                 val clbuClass = Class.forName("clbu", false, cl)
                 val clbuCtor = clbuClass.declaredConstructors.first { ctor ->
@@ -919,7 +991,7 @@ object NativeRobinHooks {
                         }
                         res
                     }
-                xlog(Log.INFO, "Installed clbu native Lumi icon drawable override hook (36 icons)")
+                xlog(Log.INFO, "Installed clbu native icon ID override hook (63 icons)")
             }.onFailure { t ->
                 xlog(Log.WARN, "clbu icon override hook skipped: ${t.message}")
             }
@@ -933,12 +1005,14 @@ object NativeRobinHooks {
     }
 
     /**
-     * Hooks SideNav V3 Compose conversation long-press menu (`ckvl` + `ckvk`) so every chat
-     * gets Google's native "Move to project" (`ckpg.d`) and "Remove from project" (`ckpg.e`) actions.
+     * Hooks SideNav V3 Compose conversation long-press menu (`clca.s` + `clbx` + `ckvk`) so every chat
+     * replaces "Add to notebook" (`ckpg.d`) with "Add to project" and supports "Remove from project" (`ckpg.e`).
      */
     private fun installComposeThreadMenuHooks(module: XposedModule, cl: ClassLoader) {
         runCatching {
-            val ckvlClass = Class.forName("ckvl", false, cl)
+            val clcaClass = Class.forName("clca", false, cl)
+            val clbxClass = Class.forName("clbx", false, cl)
+            val ckuwClass = Class.forName("ckuw", false, cl)
             val ckvkClass = Class.forName("ckvk", false, cl)
             val ckphClass = Class.forName("ckph", false, cl)
             val ckpgClass = Class.forName("ckpg", false, cl)
@@ -953,59 +1027,123 @@ object NativeRobinHooks {
                 isAccessible = true
             }
 
+            val clbxFieldD = clbxClass.getDeclaredField("d").apply { isAccessible = true }
+            val ckuwFieldB = ckuwClass.getDeclaredField("b").apply { isAccessible = true }
             val gtglFieldE = gtglClass.getDeclaredField("e").apply { isAccessible = true }
             val gtglFieldF = gtglClass.getDeclaredField("f").apply { isAccessible = true }
 
-            val ckvlInvoke = ckvlClass.declaredMethods.first { it.name == "a" && it.parameterCount == 1 }.apply {
-                isAccessible = true
-            }
-            module.hook(ckvlInvoke)
+            val clcaMethodS = clcaClass.declaredMethods.first { m ->
+                m.name == "s" &&
+                    m.parameterCount == 8 &&
+                    m.parameterTypes[0] == List::class.java &&
+                    m.parameterTypes[1] == Boolean::class.javaPrimitiveType
+            }.apply { isAccessible = true }
+
+            module.hook(clcaMethodS)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    val res = chain.proceed()
-                    runCatching {
-                        val pair = ensureFreshCache() ?: return@runCatching
-                        if (!pair.first.enabled || !pair.first.projectsEnabled) return@runCatching
-                        val gtgl = chain.getArg(0) ?: return@runCatching
-                        val rawE = (gtglFieldE.get(gtgl) as? String).orEmpty()
-                        val rawTitle = (gtglFieldF.get(gtgl) as? String).orEmpty()
-                        val realId = if (rawE.startsWith("gxu_item::")) {
-                            rawE.split("::").getOrNull(2).orEmpty()
-                        } else {
-                            rawE
-                        }
-                        val cleanTitle = rawTitle.trimStart('\u00A0', ' ').trim()
+                    val isSheetOpen = chain.getArg(1) as? Boolean ?: false
+                    if (isSheetOpen) {
+                        val transformedList = runCatching {
+                            val pair = ensureFreshCache() ?: return@runCatching null
+                            if (!pair.first.enabled || !pair.first.projectsEnabled) return@runCatching null
+                            @Suppress("UNCHECKED_CAST")
+                            val origList = (chain.getArg(0) as? List<Any?>) ?: return@runCatching null
+                            val fnObj = chain.getArg(3)
+                            val rawTarget = if (fnObj != null && clbxClass.isInstance(fnObj)) {
+                                clbxFieldD.get(fnObj)
+                            } else {
+                                null
+                            }
+                            val gtgl = when {
+                                rawTarget == null -> null
+                                gtglClass.isInstance(rawTarget) -> rawTarget
+                                ckuwClass.isInstance(rawTarget) -> ckuwFieldB.get(rawTarget)
+                                else -> null
+                            }
+                            val rawE = if (gtgl != null) (gtglFieldE.get(gtgl) as? String).orEmpty() else ""
+                            val rawTitle = if (gtgl != null) (gtglFieldF.get(gtgl) as? String).orEmpty() else ""
+                            val realId = if (rawE.startsWith("gxu_item::")) {
+                                rawE.split("::").getOrNull(2).orEmpty()
+                            } else {
+                                rawE
+                            }
+                            val cleanTitle = rawTitle.trimStart('\u00A0', ' ').trim()
 
-                        @Suppress("UNCHECKED_CAST")
-                        val list = (res as? MutableList<Any?>) ?: return@runCatching
-                        val hasMove = list.any { it != null && ckphFieldA.get(it) === ckpgMove }
-                        if (!hasMove) {
+                            val hCtx = appContext
+                            val addToProjectTextRes = hCtx?.resources?.getIdentifier(
+                                "assistant_chat_threads_chat_add_to_project_menu_description",
+                                "string",
+                                hCtx.packageName,
+                            )?.takeIf { it != 0 } ?: MOVE_TO_PROJECT_TEXT_RES_ID
+                            val addToProjectIconRes = hCtx?.resources?.getIdentifier(
+                                "assistant_lumi_icons_folder_open_24",
+                                "drawable",
+                                hCtx.packageName,
+                            )?.takeIf { it != 0 } ?: MOVE_TO_PROJECT_ICON_RES_ID
+                            val removeFromProjectTextRes = hCtx?.resources?.getIdentifier(
+                                "assistant_chat_threads_chat_remove_from_superproject_menu_description",
+                                "string",
+                                hCtx.packageName,
+                            )?.takeIf { it != 0 } ?: REMOVE_FROM_PROJECT_TEXT_RES_ID
+                            val removeFromProjectIconRes = hCtx?.resources?.getIdentifier(
+                                "assistant_lumi_icons_undo_24",
+                                "drawable",
+                                hCtx.packageName,
+                            )?.takeIf { it != 0 } ?: REMOVE_FROM_PROJECT_ICON_RES_ID
+
+                            val newList = ArrayList<Any?>(origList)
                             val moveItem = ckphCtor.newInstance(
                                 ckpgMove,
-                                MOVE_TO_PROJECT_TEXT_RES_ID,
-                                Integer.valueOf(MOVE_TO_PROJECT_ICON_RES_ID),
+                                addToProjectTextRes,
+                                Integer.valueOf(addToProjectIconRes),
                                 299035,
                             )
-                            val insertIdx = if (list.isNotEmpty()) 1.coerceAtMost(list.size) else 0
-                            list.add(insertIdx, moveItem)
-                        }
+                            val existingMoveIdx = newList.indexOfFirst { it != null && ckphFieldA.get(it) === ckpgMove }
+                            if (existingMoveIdx >= 0) {
+                                newList[existingMoveIdx] = moveItem
+                            } else {
+                                val deleteIdx = newList.indexOfLast {
+                                    val act = if (it != null) ckphFieldA.get(it) else null
+                                    (act as? Enum<*>)?.name == "DELETE" || act?.toString()?.contains("DELETE") == true
+                                }
+                                val insertIdx = if (deleteIdx >= 0) deleteIdx else newList.size
+                                newList.add(insertIdx, moveItem)
+                            }
 
-                        val assigned = pair.second.findProjectForChat(realId, cleanTitle)
-                        val hasRemove = list.any { it != null && ckphFieldA.get(it) === ckpgRemove }
-                        if (assigned != null && !hasRemove) {
-                            val removeItem = ckphCtor.newInstance(
-                                ckpgRemove,
-                                REMOVE_FROM_PROJECT_TEXT_RES_ID,
-                                Integer.valueOf(REMOVE_FROM_PROJECT_ICON_RES_ID),
-                                300085,
-                            )
-                            val moveIdx = list.indexOfFirst { it != null && ckphFieldA.get(it) === ckpgMove }
-                            list.add((moveIdx + 1).coerceIn(0, list.size), removeItem)
+                            val assigned = if (realId.isNotEmpty() || cleanTitle.isNotEmpty()) {
+                                pair.second.findProjectForChat(realId, cleanTitle)
+                            } else {
+                                null
+                            }
+                            val existingRemoveIdx = newList.indexOfFirst { it != null && ckphFieldA.get(it) === ckpgRemove }
+                            if (assigned != null) {
+                                val removeItem = ckphCtor.newInstance(
+                                    ckpgRemove,
+                                    removeFromProjectTextRes,
+                                    Integer.valueOf(removeFromProjectIconRes),
+                                    300085,
+                                )
+                                if (existingRemoveIdx >= 0) {
+                                    newList[existingRemoveIdx] = removeItem
+                                } else {
+                                    val moveIdx = newList.indexOfFirst { it != null && ckphFieldA.get(it) === ckpgMove }
+                                    newList.add((moveIdx + 1).coerceIn(0, newList.size), removeItem)
+                                }
+                            } else if (existingRemoveIdx >= 0 && pair.first.replaceNotebooks) {
+                                newList.removeAt(existingRemoveIdx)
+                            }
+                            newList
+                        }.onFailure { t ->
+                            xlog(Log.WARN, "clca.s menu transform error: ${t.message}")
+                        }.getOrNull()
+
+                        if (transformedList != null) {
+                            val newArgs = Array(8) { idx -> if (idx == 0) transformedList else chain.getArg(idx) }
+                            return@intercept chain.proceed(newArgs)
                         }
-                    }.onFailure { t ->
-                        xlog(Log.WARN, "ckvl menu inject error: ${t.message}")
                     }
-                    res
+                    chain.proceed()
                 }
 
             val ckvkCidField = ckvkClass.declaredFields.first { it.type == Int::class.javaPrimitiveType }.apply {
@@ -1020,7 +1158,10 @@ object NativeRobinHooks {
                     val thisObj = chain.thisObject
                     val ckpgArg = chain.getArg(0)
                     val gtglArg = chain.getArg(1)
-                    if (thisObj != null && ckpgArg != null && gtglArg != null && ckvkCidField.getInt(thisObj) == 0) {
+                    if (thisObj != null && ckpgArg != null && gtglArg != null) {
+                        val pair = ensureFreshCache()
+                        val projectsActive = pair?.first?.enabled == true && pair.first.projectsEnabled
+                        val cid = ckvkCidField.getInt(thisObj)
                         val rawE = (gtglFieldE.get(gtglArg) as? String).orEmpty()
                         val rawTitle = (gtglFieldF.get(gtglArg) as? String).orEmpty()
                         val realId = if (rawE.startsWith("gxu_item::")) {
@@ -1030,11 +1171,17 @@ object NativeRobinHooks {
                         }
                         val cleanTitle = rawTitle.trimStart('\u00A0', ' ').trim()
 
-                        if (ckpgArg === ckpgMove) {
-                            mainHandler.post { onMoveThreadRequested?.invoke(realId, cleanTitle) }
+                        if (projectsActive && ckpgArg === ckpgMove) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastMoveSheetRequestMs > 250L) {
+                                lastMoveSheetRequestMs = now
+                                mainHandler.postDelayed({
+                                    onMoveThreadRequested?.invoke(realId, cleanTitle)
+                                }, 90L)
+                            }
                             return@intercept hvudUnit
                         }
-                        if (ckpgArg === ckpgRemove) {
+                        if (projectsActive && ckpgArg === ckpgRemove) {
                             val ctx = appContext
                             if (ctx != null) {
                                 val updated = CompanionBridge.loadProjects(ctx)
@@ -1044,7 +1191,7 @@ object NativeRobinHooks {
                             }
                             return@intercept hvudUnit
                         }
-                        if (rawE.startsWith("gxu_item::")) {
+                        if (cid == 0 && rawE.startsWith("gxu_item::")) {
                             val matched = syntheticChatTargets[rawE]?.matchedGtgl
                                 ?: knownThreadsByConvId[ProjectStoreState.normalizeConvId(realId)]?.gtgl
                                 ?: knownThreadsByTitle[cleanTitle.lowercase(Locale.US)]?.gtgl
@@ -1057,7 +1204,7 @@ object NativeRobinHooks {
                 }
 
             composeMenuInstalled.set(true)
-            xlog(Log.INFO, "Installed native Compose thread menu 'Move to project' hooks (ckvl/ckvk)")
+            xlog(Log.INFO, "Installed native Compose thread menu 'Add to project' hooks (clca.s/ckvk)")
         }.onFailure { t ->
             xlog(Log.WARN, "Compose thread menu hook skipped: ${t.message}")
         }
@@ -1103,9 +1250,7 @@ object NativeRobinHooks {
                                 ?: return@runCatching
                             val assigned = pair.second.findProjectForChat(rawId, title)
                             moveBtn.visibility = View.VISIBLE
-                            if (assigned != null) {
-                                moveBtn.text = "Project · ${assigned.name}"
-                            }
+                            moveBtn.text = if (assigned != null) "Add to project · ${assigned.name}" else "Add to project"
                             moveBtn.setOnClickListener {
                                 runCatching { ckppDismiss.invoke(frag) }
                                 mainHandler.postDelayed({

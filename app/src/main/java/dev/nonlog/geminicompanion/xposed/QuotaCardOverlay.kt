@@ -39,11 +39,9 @@ class QuotaCardOverlay(
     private var latestQuota: QuotaSnapshot? = null
     private var lastDrawerNodes: List<UiNodeSnapshot> = emptyList()
 
-    // Locked footer anchor coordinates per (drawerW, drawerH, accountName, tierLabel)
-    // Guarantees 0.0px vertical/horizontal jitter when scrolling sidebar conversations!
-    private var lockedGeomKey: String = ""
-    private var lockedMarginStart: Int = -1
-    private var lockedTopMargin: Int = -1
+    // Fallback last settled coordinates (used ONLY if Settings node is temporarily absent in a frame)
+    private var lastSettledLeft: Int = -1
+    private var lastSettledTop: Int = -1
 
     fun loadInitial() {
         val cached = CompanionBridge.loadQuota(activity)
@@ -143,16 +141,21 @@ class QuotaCardOverlay(
         val drawerW = drawerContainer.width
         if (drawerH <= 0 || drawerW <= 0) return false
 
+        // Never anchor while IME (soft keyboard) is open or mid-close animation, preventing upward drift!
+        val imeBottom = if (android.os.Build.VERSION.SDK_INT >= 30) {
+            drawerContainer.rootWindowInsets?.getInsets(android.view.WindowInsets.Type.ime())?.bottom ?: 0
+        } else {
+            @Suppress("DEPRECATION")
+            val r = android.graphics.Rect()
+            drawerContainer.getWindowVisibleDisplayFrame(r)
+            if (r.height() > 0 && drawerH - r.height() > dp(120f)) drawerH - r.height() else 0
+        }
+        if (imeBottom > dp(24f)) {
+            return false
+        }
+
         val acctName = NativeRobinHooks.footerAccountName
         val tierLbl = NativeRobinHooks.footerTierLabel
-        val geomKey = "$drawerW:$drawerH:$acctName:$tierLbl"
-
-        if (geomKey == lockedGeomKey && lockedMarginStart >= 0 && lockedTopMargin >= 0) {
-            val lp = badge.layoutParams as? FrameLayout.LayoutParams
-            if (lp != null && lp.marginStart == lockedMarginStart && lp.topMargin == lockedTopMargin) {
-                return true
-            }
-        }
 
         val containerLoc = IntArray(2)
         drawerContainer.getLocationOnScreen(containerLoc)
@@ -167,7 +170,7 @@ class QuotaCardOverlay(
                 (it.contentDesc.equals("Settings", ignoreCase = true) ||
                     it.text.equals("Settings", ignoreCase = true) ||
                     it.contentDesc.contains("设置"))
-        } ?: return lockedGeomKey == geomKey && lockedMarginStart >= 0 && lockedTopMargin >= 0
+        } ?: return lastSettledLeft >= 0 && lastSettledTop >= 0
 
         val gearCenterY = settingsNode.bounds.centerY()
         val settingsLeft = settingsNode.bounds.left
@@ -199,7 +202,7 @@ class QuotaCardOverlay(
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
         val badgeW = badge.measuredWidth.coerceAtLeast(dp(102f))
-        val badgeH = badge.measuredHeight.coerceAtLeast(dp(26f))
+        val badgeH = badge.measuredHeight.coerceAtLeast(dp(24f))
 
         val relProfileRight = profileRight - drawerLeft
         val relSettingsLeft = settingsLeft - drawerLeft
@@ -208,18 +211,15 @@ class QuotaCardOverlay(
         val maxLeft = (relSettingsLeft - badgeW - dp(8f)).coerceAtLeast(minLeft)
         val targetLeft = centeredLeft.coerceIn(minLeft, maxLeft)
 
-        // Vertical position uses ONLY the non-scrolling Settings button centerY (exact match to Avatar & Adam/ULTRA)
-        val targetTop = (gearCenterY - drawerTop - badgeH / 2)
-            .coerceIn(0, (drawerH - badgeH).coerceAtLeast(0))
+        // Vertical position tracks Settings button centerY live, strictly clamped inside the static footer band
+        val minFooterTop = (settingsNode.bounds.top - drawerTop - dp(1f)).coerceAtLeast(0)
+        val maxFooterTop = (drawerH - badgeH).coerceAtLeast(minFooterTop)
+        val targetTop = (gearCenterY - drawerTop - badgeH / 2).coerceIn(minFooterTop, maxFooterTop)
 
         if (drawerAtRest) {
-            lockedGeomKey = geomKey
-            lockedMarginStart = targetLeft
-            lockedTopMargin = targetTop
+            lastSettledLeft = targetLeft
+            lastSettledTop = targetTop
         }
-
-        val finalLeft = if (lockedMarginStart >= 0 && geomKey == lockedGeomKey) lockedMarginStart else targetLeft
-        val finalTop = if (lockedTopMargin >= 0 && geomKey == lockedGeomKey) lockedTopMargin else targetTop
 
         val lp = (badge.layoutParams as? FrameLayout.LayoutParams)
             ?: FrameLayout.LayoutParams(
@@ -227,13 +227,13 @@ class QuotaCardOverlay(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.START,
             )
-        if (lp.gravity != (Gravity.TOP or Gravity.START) ||
-            lp.marginStart != finalLeft ||
-            lp.topMargin != finalTop
-        ) {
+        val needUpdate = lp.gravity != (Gravity.TOP or Gravity.START) ||
+            kotlin.math.abs(lp.marginStart - targetLeft) > 2 ||
+            kotlin.math.abs(lp.topMargin - targetTop) > 2
+        if (needUpdate) {
             lp.gravity = Gravity.TOP or Gravity.START
-            lp.marginStart = finalLeft
-            lp.topMargin = finalTop
+            lp.marginStart = targetLeft
+            lp.topMargin = targetTop
             lp.bottomMargin = 0
             badge.layoutParams = lp
         }
@@ -257,7 +257,7 @@ class QuotaCardOverlay(
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4f), dp(2f), dp(4f), dp(2f))
+            setPadding(dp(4f), dp(1f), dp(4f), dp(1f))
             // Completely borderless / backgroundless at rest (subtle rounded ripple only when tapped)
             val mask = GradientDrawable().apply {
                 setColor(Color.WHITE)
@@ -324,7 +324,7 @@ class QuotaCardOverlay(
         }
 
         val r5 = buildRow("5h", if (dark) "#A8C7FA" else "#0B57D0", topMarginDp = 0f)
-        val rW = buildRow("7d", if (dark) "#7CACF8" else "#1A73E8", topMarginDp = 5f)
+        val rW = buildRow("7d", if (dark) "#7CACF8" else "#1A73E8", topMarginDp = 3.5f)
 
         card.addView(r5[0])
         card.addView(rW[0])

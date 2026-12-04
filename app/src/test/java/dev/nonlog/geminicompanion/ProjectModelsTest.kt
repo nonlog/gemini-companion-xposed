@@ -57,11 +57,47 @@ class ProjectModelsTest {
     }
 
     @Test
-    fun iconCatalogHas42LumiIconsSyncedWithDesktop() {
+    fun iconCatalogHas63DeduplicatedLumiVectorIconsSyncedWithDesktop() {
         val all = dev.nonlog.geminicompanion.model.ProjectIconCatalog.ALL
-        assertEquals(42, all.size)
-        assertEquals("desktop", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("desktop"))
-        assertEquals("server", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("server"))
-        assertEquals("agent", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("agent"))
+        assertEquals(63, all.size)
+        val keys = all.map { it.key }.toSet()
+        val pathSets = all.map { it.paths.joinToString("|") }.toSet()
+        assertEquals(63, keys.size)
+        assertEquals(63, pathSets.size)
+
+        for (spec in all) {
+            var moveCount = 0
+            var minX = Float.POSITIVE_INFINITY
+            var minY = Float.POSITIVE_INFINITY
+            var maxX = Float.NEGATIVE_INFINITY
+            var maxY = Float.NEGATIVE_INFINITY
+            val sink = object : dev.nonlog.geminicompanion.model.SvgPathSink {
+                private fun track(x: Float, y: Float) {
+                    if (x < minX) minX = x
+                    if (y < minY) minY = y
+                    if (x > maxX) maxX = x
+                    if (y > maxY) maxY = y
+                }
+                override fun moveTo(x: Float, y: Float) { moveCount++; track(x, y) }
+                override fun lineTo(x: Float, y: Float) = track(x, y)
+                override fun quadTo(x1: Float, y1: Float, x2: Float, y2: Float) = track(x2, y2)
+                override fun cubicTo(x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float) = track(x3, y3)
+                override fun close() {}
+            }
+            for (d in spec.paths) {
+                dev.nonlog.geminicompanion.model.SvgPathRenderer.emitPath(d, sink)
+            }
+            org.junit.Assert.assertTrue("Icon ${spec.key} must emit path moves", moveCount > 0)
+            org.junit.Assert.assertTrue("Icon ${spec.key} bounds valid ($minX..$maxX, $minY..$maxY)", minX >= -20f && minY >= -20f && maxX <= 980f && maxY <= 980f)
+        }
+
+        assertEquals("android", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("android"))
+        assertEquals("windows", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("windows"))
+        assertEquals("terminal", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("terminal"))
+        assertEquals("server", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("vps"))
+        assertEquals("gateway", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("newapi"))
+        assertEquals("serverless", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("cloudflare"))
+        assertEquals("deploy", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("vercel"))
+        assertEquals("memory", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("memory"))
     }
 }

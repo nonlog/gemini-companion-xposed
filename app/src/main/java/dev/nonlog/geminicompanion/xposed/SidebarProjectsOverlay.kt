@@ -149,8 +149,7 @@ class SidebarProjectsOverlay(
             } else {
                 for (proj in state.projects) {
                     val isCurrent = currentAssigned?.id == proj.id
-                    val iconId = ProjectIconCatalog.resolveHostDrawableId(activity, proj.icon, proj.iconId)
-                    val iconDrawable = if (iconId != 0) runCatching { activity.getDrawable(iconId)?.mutate() }.getOrNull() else null
+                    val iconDrawable = ProjectIconCatalog.createDrawable(activity, proj.icon, proj.iconId, sizeDp = 24f)
                     body.addView(
                         GeminiSheetHelper.makeSheetListRow(
                             activity,
@@ -164,7 +163,7 @@ class SidebarProjectsOverlay(
                                 .assignChat(proj.id, normId.ifEmpty { null }, cleanTitle)
                             CompanionBridge.saveProjects(activity, next)
                             notifyProjectsMutated(triggerSync = true)
-                            Toast.makeText(activity, "Moved to ${proj.name}", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(activity, "Added to ${proj.name}", Toast.LENGTH_SHORT).show()
                             sheet.dismiss()
                         }
                     )
@@ -474,6 +473,14 @@ class SidebarProjectsOverlay(
 
     private fun showAddChatsSheet(proj: ProjectFolder) {
         val candidateMap = LinkedHashMap<String, Pair<String?, String>>()
+        for (existingItem in proj.items) {
+            if (existingItem.title.isNotBlank()) {
+                candidateMap.putIfAbsent(
+                    existingItem.title.lowercase(Locale.US),
+                    existingItem.convId.ifBlank { null } to existingItem.title,
+                )
+            }
+        }
         for (kt in NativeRobinHooks.getRecentThreadsList()) {
             if (kt.title.isNotBlank()) {
                 candidateMap.putIfAbsent(kt.title.lowercase(Locale.US), kt.normConvId.ifBlank { null } to kt.title)
@@ -489,12 +496,6 @@ class SidebarProjectsOverlay(
             if (t.isNotBlank()) {
                 candidateMap.putIfAbsent(t.lowercase(Locale.US), null to t)
             }
-        }
-        for (existingItem in proj.items) {
-            candidateMap.putIfAbsent(
-                existingItem.title.lowercase(Locale.US),
-                existingItem.convId.ifBlank { null } to existingItem.title,
-            )
         }
 
         if (candidateMap.isEmpty()) {
@@ -514,26 +515,22 @@ class SidebarProjectsOverlay(
             for ((cid, title) in entries) {
                 val key = title.lowercase(Locale.US)
                 val normCid = ProjectStoreState.normalizeConvId(cid)
-                var isChecked = selectedKeys.contains(key) || (normCid.isNotEmpty() && selectedIds.contains(normCid))
-                val row = GeminiSheetHelper.makeSheetListRow(
-                    activity,
-                    title,
-                    p,
-                    icon = lumiIcon("assistant_lumi_icons_chat_bubble_24", "gs2_chat_bubble_wght300rond100_vd_theme_24"),
-                    trailing = if (isChecked) "✓" else "",
-                    highlighted = isChecked,
-                ) {}
-                val trailingTv = row.getChildAt(row.childCount - 1) as? TextView
-                row.setOnClickListener {
-                    isChecked = !isChecked
-                    if (isChecked) {
+                val initiallyChecked = selectedKeys.contains(key) || (normCid.isNotEmpty() && selectedIds.contains(normCid))
+                val row = GeminiSheetHelper.makeCheckableSheetRow(
+                    activity = activity,
+                    label = title,
+                    p = p,
+                    icon = ProjectIconCatalog.createDrawable(activity, "chat", sizeDp = 22f),
+                    checkIcon = lumiIcon("assistant_lumi_icons_check_24", "gs2_check_wght300rond100_vd_theme_24"),
+                    initiallyChecked = initiallyChecked,
+                ) { nowChecked ->
+                    if (nowChecked) {
                         selectedKeys.add(key)
                         if (normCid.isNotEmpty()) selectedIds.add(normCid)
                     } else {
                         selectedKeys.remove(key)
                         if (normCid.isNotEmpty()) selectedIds.remove(normCid)
                     }
-                    trailingTv?.text = if (isChecked) "✓" else ""
                 }
                 body.addView(row)
             }
@@ -649,20 +646,19 @@ class SidebarProjectsOverlay(
                 for (c in 0 until cols) {
                     if (idx < specs.size) {
                         val spec = specs[idx]
-                        val resId = ProjectIconCatalog.resolveHostDrawableId(activity, spec.key, spec.fallbackGtanId)
-                        val drawable = if (resId != 0) runCatching { activity.getDrawable(resId)?.mutate() }.getOrNull() else null
+                        val drawable = ProjectIconCatalog.createDrawable(activity, spec.key, spec.fallbackGtanId, sizeDp = 20f)
                         val iv = ImageView(activity).apply {
-                            if (drawable != null) setImageDrawable(drawable)
+                            setImageDrawable(drawable)
                             scaleType = ImageView.ScaleType.FIT_CENTER
                             layoutParams = FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.CENTER)
                         }
                         val cell = FrameLayout(activity).apply {
-                            minimumHeight = dp(40f)
+                            minimumHeight = dp(38f)
                             contentDescription = spec.label
                             isClickable = true
                             isFocusable = true
-                            layoutParams = LinearLayout.LayoutParams(0, dp(40f), 1f).apply {
-                                if (c < cols - 1) marginEnd = dp(6f)
+                            layoutParams = LinearLayout.LayoutParams(0, dp(38f), 1f).apply {
+                                if (c < cols - 1) marginEnd = dp(5f)
                             }
                             addView(iv)
                             setOnClickListener {
@@ -674,8 +670,8 @@ class SidebarProjectsOverlay(
                         row.addView(cell)
                     } else {
                         row.addView(FrameLayout(activity).apply {
-                            layoutParams = LinearLayout.LayoutParams(0, dp(40f), 1f).apply {
-                                if (c < cols - 1) marginEnd = dp(6f)
+                            layoutParams = LinearLayout.LayoutParams(0, dp(38f), 1f).apply {
+                                if (c < cols - 1) marginEnd = dp(5f)
                             }
                         })
                     }

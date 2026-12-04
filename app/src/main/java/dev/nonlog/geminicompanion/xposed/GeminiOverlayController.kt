@@ -202,8 +202,13 @@ class GeminiOverlayController(
                 "GeminiCompanion",
                 "Drawer state changed: open=$drawerOpen nativeSideNav=${NativeRobinHooks.isSideNavHookActive} nodes=${drawerNodes.size}",
             )
-            if (drawerOpen && settings.quotaCardEnabled) {
-                NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = false)
+            if (drawerOpen) {
+                if (settings.quotaCardEnabled) {
+                    NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = false)
+                }
+                // Follow-up sync passes once IME dismiss & drawer slide animations completely settle
+                mainHandler.postDelayed({ if (!destroyed && !activity.isFinishing) performSync() }, 180L)
+                mainHandler.postDelayed({ if (!destroyed && !activity.isFinishing) performSync() }, 420L)
             }
         }
 
