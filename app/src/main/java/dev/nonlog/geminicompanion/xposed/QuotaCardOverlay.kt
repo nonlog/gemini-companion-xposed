@@ -102,7 +102,11 @@ class QuotaCardOverlay(
         }
 
         val badge = ensureBadgeView(drawerContainer)
-        positionBadgeInStaticFooter(badge, drawerContainer, drawerNodes)
+        val positioned = positionBadgeInStaticFooter(badge, drawerContainer, drawerNodes)
+        if (!positioned) {
+            badge.visibility = View.INVISIBLE
+            return
+        }
         if (badge.visibility != View.VISIBLE) {
             badge.visibility = View.VISIBLE
             badge.bringToFront()
@@ -125,17 +129,19 @@ class QuotaCardOverlay(
     }
 
     /**
-     * Anchors the transparent, borderless 5h/7d bar strictly inside Gemini's static footer (`ckur`:
-     * profile name/tier + Settings gear), below the `LazyColumn` viewport.
+     * Anchors the transparent, borderless 5h/7d bar strictly to the `Settings` gear's exact vertical
+     * center and horizontally centered between `Adam/ULTRA` and `Settings` inside Gemini's static footer (`ckur`).
+     * Never averages Y with text nodes (preventing scrolling LazyColumn items from shifting Y upward)
+     * and waits until `Settings` is laid out before locking coordinates.
      */
     private fun positionBadgeInStaticFooter(
         badge: LinearLayout,
         drawerContainer: ViewGroup,
         drawerNodes: List<UiNodeSnapshot>,
-    ) {
+    ): Boolean {
         val drawerH = drawerContainer.height
         val drawerW = drawerContainer.width
-        if (drawerH <= 0 || drawerW <= 0) return
+        if (drawerH <= 0 || drawerW <= 0) return false
 
         val acctName = NativeRobinHooks.footerAccountName
         val tierLbl = NativeRobinHooks.footerTierLabel
@@ -144,7 +150,7 @@ class QuotaCardOverlay(
         if (geomKey == lockedGeomKey && lockedMarginStart >= 0 && lockedTopMargin >= 0) {
             val lp = badge.layoutParams as? FrameLayout.LayoutParams
             if (lp != null && lp.marginStart == lockedMarginStart && lp.topMargin == lockedTopMargin) {
-                return
+                return true
             }
         }
 
@@ -154,14 +160,17 @@ class QuotaCardOverlay(
         val drawerTop = containerLoc[1]
         val drawerAtRest = kotlin.math.abs(drawerLeft) <= dp(8f)
 
-        val footerZoneTop = drawerTop + drawerH - dp(86f)
+        val footerZoneTop = drawerTop + drawerH - dp(84f)
         val settingsNode = drawerNodes.lastOrNull {
-            it.bounds.top >= footerZoneTop && (
-                it.contentDesc.equals("Settings", ignoreCase = true) ||
+            it.bounds.top >= footerZoneTop &&
+                it.bounds.left >= drawerLeft + drawerW / 2 &&
+                (it.contentDesc.equals("Settings", ignoreCase = true) ||
                     it.text.equals("Settings", ignoreCase = true) ||
-                    it.contentDesc.contains("设置")
-                )
-        }
+                    it.contentDesc.contains("设置"))
+        } ?: return lockedGeomKey == geomKey && lockedMarginStart >= 0 && lockedTopMargin >= 0
+
+        val gearCenterY = settingsNode.bounds.centerY()
+        val settingsLeft = settingsNode.bounds.left
 
         val knownProfileLabels = buildSet {
             if (acctName.isNotBlank()) add(acctName.lowercase())
@@ -172,34 +181,18 @@ class QuotaCardOverlay(
             add("plus")
         }
 
-        val settingsLeft = settingsNode?.bounds?.left ?: (drawerLeft + drawerW - dp(68f))
-        val bandTop = settingsNode?.bounds?.top?.minus(dp(10f)) ?: footerZoneTop
-        val bandBottom = settingsNode?.bounds?.bottom?.plus(dp(12f)) ?: (drawerTop + drawerH)
-
+        // Match ONLY known static account/tier labels strictly aligned with the Settings gear row
         val profileNodes = drawerNodes.filter { n ->
             val txt = n.text.trim()
             txt.isNotEmpty() &&
-                n.bounds.top >= bandTop &&
-                n.bounds.bottom <= bandBottom &&
-                n.bounds.right < settingsLeft - dp(24f) &&
-                (knownProfileLabels.contains(txt.lowercase()) || (txt.length <= 16 && n.bounds.left in (drawerLeft + dp(76f))..(drawerLeft + dp(148f))))
+                knownProfileLabels.contains(txt.lowercase()) &&
+                kotlin.math.abs(n.bounds.centerY() - gearCenterY) <= dp(24f) &&
+                n.bounds.left < drawerLeft + drawerW / 2 &&
+                n.bounds.right < settingsLeft - dp(24f)
         }
 
         val profileRight = profileNodes.maxOfOrNull { it.bounds.right }
-            ?: (drawerLeft + dp(140f))
-
-        val profileCenterY = if (profileNodes.isNotEmpty()) {
-            (profileNodes.minOf { it.bounds.top } + profileNodes.maxOf { it.bounds.bottom }) / 2
-        } else {
-            null
-        }
-
-        val centerYScreen = when {
-            settingsNode != null && profileCenterY != null -> (settingsNode.bounds.centerY() + profileCenterY) / 2
-            settingsNode != null -> settingsNode.bounds.centerY()
-            profileCenterY != null -> profileCenterY
-            else -> drawerTop + drawerH - dp(44f)
-        }
+            ?: (drawerLeft + dp(136f))
 
         badge.measure(
             View.MeasureSpec.makeMeasureSpec(drawerW, View.MeasureSpec.AT_MOST),
@@ -208,17 +201,18 @@ class QuotaCardOverlay(
         val badgeW = badge.measuredWidth.coerceAtLeast(dp(102f))
         val badgeH = badge.measuredHeight.coerceAtLeast(dp(26f))
 
-        val gapLeft = (profileRight - drawerLeft) + dp(10f)
-        val gapRight = (settingsLeft - drawerLeft) - dp(10f)
-        val availableGap = (gapRight - gapLeft).coerceAtLeast(badgeW)
-        val targetLeft = (gapLeft + (availableGap - badgeW) / 2)
-            .coerceIn(dp(132f), (drawerW - badgeW - dp(60f)).coerceAtLeast(dp(132f)))
-        val minTop = (drawerH - dp(76f)).coerceAtLeast(0)
-        val maxTop = (drawerH - badgeH - dp(12f)).coerceAtLeast(minTop)
-        val targetTop = (centerYScreen - drawerTop - badgeH / 2)
-            .coerceIn(minTop, maxTop)
+        val relProfileRight = profileRight - drawerLeft
+        val relSettingsLeft = settingsLeft - drawerLeft
+        val centeredLeft = relProfileRight + (relSettingsLeft - relProfileRight - badgeW) / 2
+        val minLeft = (relProfileRight + dp(8f)).coerceAtLeast(dp(120f))
+        val maxLeft = (relSettingsLeft - badgeW - dp(8f)).coerceAtLeast(minLeft)
+        val targetLeft = centeredLeft.coerceIn(minLeft, maxLeft)
 
-        if (drawerAtRest && settingsNode != null) {
+        // Vertical position uses ONLY the non-scrolling Settings button centerY (exact match to Avatar & Adam/ULTRA)
+        val targetTop = (gearCenterY - drawerTop - badgeH / 2)
+            .coerceIn(0, (drawerH - badgeH).coerceAtLeast(0))
+
+        if (drawerAtRest) {
             lockedGeomKey = geomKey
             lockedMarginStart = targetLeft
             lockedTopMargin = targetTop
@@ -243,6 +237,7 @@ class QuotaCardOverlay(
             lp.bottomMargin = 0
             badge.layoutParams = lp
         }
+        return true
     }
 
     private fun ensureBadgeView(drawerContainer: ViewGroup): LinearLayout {
@@ -288,6 +283,7 @@ class QuotaCardOverlay(
             }
             val lbl = TextView(activity).apply {
                 text = prefix
+                includeFontPadding = false
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 setTextColor(textColor)
                 layoutParams = LinearLayout.LayoutParams(dp(18f), ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -313,6 +309,7 @@ class QuotaCardOverlay(
 
             val pctTv = TextView(activity).apply {
                 text = "--%"
+                includeFontPadding = false
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 setTextColor(textColor)
                 typeface = Typeface.create("google-sans-medium", Typeface.NORMAL)
@@ -327,7 +324,7 @@ class QuotaCardOverlay(
         }
 
         val r5 = buildRow("5h", if (dark) "#A8C7FA" else "#0B57D0", topMarginDp = 0f)
-        val rW = buildRow("7d", if (dark) "#7CACF8" else "#1A73E8", topMarginDp = 4f)
+        val rW = buildRow("7d", if (dark) "#7CACF8" else "#1A73E8", topMarginDp = 5f)
 
         card.addView(r5[0])
         card.addView(rW[0])
