@@ -393,7 +393,8 @@ class SidebarProjectsOverlay(
         pendingNewChatProjectId = proj.id
         pendingNewChatFromConvId = NativeRobinHooks.activeConvId
         pendingNewChatAt = System.currentTimeMillis()
-        val clicked = UiNodeInspector.clickSidebarChatByTitle(cachedDrawerContainer, "New chat") ||
+        val clicked = NativeRobinHooks.triggerNativeNewChat() ||
+            UiNodeInspector.clickSidebarChatByTitle(cachedDrawerContainer, "New chat") ||
             UiNodeInspector.clickSidebarChatByTitle(cachedDrawerContainer, "新对话")
         if (clicked) {
             Toast.makeText(activity, "New chat will be saved to ${proj.name}", Toast.LENGTH_SHORT).show()

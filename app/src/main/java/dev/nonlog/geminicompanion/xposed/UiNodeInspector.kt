@@ -245,9 +245,18 @@ object UiNodeInspector {
         val target = title.trim()
         if (drawerRoot == null || target.isEmpty()) return false
         val nodes = collectNodes(drawerRoot, maxNodes = 400)
-        val hit = nodes.firstOrNull { it.text.equals(target, ignoreCase = true) }
-            ?: nodes.firstOrNull { it.text.contains(target, ignoreCase = true) || target.contains(it.text, ignoreCase = true) }
-        return hit?.performClick() == true
+        val exact = nodes.firstOrNull {
+            it.text.equals(target, ignoreCase = true) || it.contentDesc.equals(target, ignoreCase = true)
+        }
+        if (exact != null) return exact.performClick()
+
+        val fuzzy = nodes.firstOrNull {
+            it.text.length >= 2 && (
+                it.text.contains(target, ignoreCase = true) ||
+                    (target.length >= 4 && target.contains(it.text, ignoreCase = true))
+                )
+        }
+        return fuzzy?.performClick() == true
     }
 
     data class SidebarSectionBounds(

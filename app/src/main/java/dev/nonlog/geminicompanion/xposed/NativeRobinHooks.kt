@@ -120,6 +120,32 @@ object NativeRobinHooks {
     @Volatile
     private var lastQuotaRefreshAtMs: Long = 0L
 
+    @Volatile
+    private var latestQuickLinkHandler: Any? = null
+
+    @Volatile
+    private var latestQuickLinkInvoke: Method? = null
+
+    @Volatile
+    private var latestNewChatCkuo: Any? = null
+
+    /**
+     * Triggers Gemini Android's native SideNav "New chat" QuickLink (`ckvg.a(ckuo)`),
+     * closing the drawer cleanly and starting a brand-new conversation regardless of scroll position.
+     */
+    fun triggerNativeNewChat(): Boolean {
+        val handler = latestQuickLinkHandler ?: return false
+        val invokeMethod = latestQuickLinkInvoke ?: return false
+        val ckuo = latestNewChatCkuo ?: return false
+        return runCatching {
+            invokeMethod.invoke(handler, ckuo)
+            xlog(Log.INFO, "Triggered native SideNav NEW_CHAT QuickLink")
+            true
+        }.onFailure { t ->
+            xlog(Log.WARN, "triggerNativeNewChat failed: ${t.message}")
+        }.getOrDefault(false)
+    }
+
     private fun tryCreateViewModelFromOwner(owner: Any, vmClass: Class<*>): Any? {
         return runCatching {
             val factory = owner.javaClass.getMethod("getDefaultViewModelProviderFactory").invoke(owner)
@@ -422,6 +448,13 @@ object NativeRobinHooks {
                 it.parameterCount == 12 && it.parameterTypes[0] == ckunClass && it.parameterTypes[7] != String::class.java
             }.apply { isAccessible = true }
             val ckuoFieldA = ckuoClass.getDeclaredField("a").apply { isAccessible = true }
+            val ckvgClassRef = runCatching { Class.forName("ckvg", false, cl) }.getOrNull()
+            val ckvgInvokeRef = ckvgClassRef?.declaredMethods?.firstOrNull {
+                it.name == "a" && it.parameterCount == 1
+            }?.apply { isAccessible = true }
+            if (ckvgInvokeRef != null) {
+                latestQuickLinkInvoke = ckvgInvokeRef
+            }
 
             val ckuvCtor = ckuvClass.declaredConstructors.first { it.parameterCount == 4 }.apply { isAccessible = true }
             val ckuvFieldB = ckuvClass.getDeclaredField("b").apply { isAccessible = true }
@@ -520,15 +553,51 @@ object NativeRobinHooks {
                     val origCkuy = originalCkuyMap[inCkuy] ?: inCkuy
 
                     runCatching {
+                        if (ckvgClassRef != null) {
+                            for (f in ckvqOrderedFields) {
+                                val v = f.get(origCkvq)
+                                if (v != null && ckvgClassRef.isInstance(v)) {
+                                    latestQuickLinkHandler = v
+                                    break
+                                }
+                            }
+                        }
+
+                        @Suppress("UNCHECKED_CAST")
+                        val topLinks = ckuyOrderedFields[0].get(origCkuy) as? List<Any?> ?: emptyList()
+                        @Suppress("UNCHECKED_CAST")
+                        val bodyList = ckuyOrderedFields[1].get(origCkuy) as? List<Any?> ?: emptyList()
+
+                        val allLinks = topLinks + bodyList
+                        val foundNewChat = allLinks.firstOrNull { item ->
+                            if (item == null || item.javaClass != ckuoClass) return@firstOrNull false
+                            val eName = ((ckuoFieldA.get(item) as? Enum<*>)?.name ?: "").uppercase(Locale.US)
+                            eName == "NEW_CHAT" || (eName.contains("NEW") && eName.contains("CHAT"))
+                        } ?: runCatching {
+                            val newChatEnum = ckunClass.enumConstants?.firstOrNull { c ->
+                                val n = (c as? Enum<*>)?.name?.uppercase(Locale.US).orEmpty()
+                                n == "NEW_CHAT" || (n.contains("NEW") && n.contains("CHAT"))
+                            }
+                            if (newChatEnum != null) {
+                                ckuoCtor12.newInstance(
+                                    newChatEnum,
+                                    false, true, false, false, false, false,
+                                    null, null, null, null, 1,
+                                )
+                            } else {
+                                null
+                            }
+                        }.getOrNull()
+                        if (foundNewChat != null) {
+                            latestNewChatCkuo = foundNewChat
+                        }
+
                         @Suppress("UNCHECKED_CAST")
                         val footerList = ckuyOrderedFields[2].get(origCkuy) as? List<Any?>
                         footerList?.firstOrNull { it != null && it.javaClass == ckurClass }?.let { ckur ->
                             footerTierLabel = (ckurFieldA.get(ckur) as? String).orEmpty().trim()
                             footerAccountName = (ckurFieldC.get(ckur) as? String).orEmpty().trim()
                         }
-
-                        @Suppress("UNCHECKED_CAST")
-                        val bodyList = ckuyOrderedFields[1].get(origCkuy) as? List<Any?> ?: emptyList()
 
                         val recentsHeader = bodyList.firstOrNull {
                             it != null && it.javaClass == ckupClass && ckupFieldA.get(it) == "recents"
