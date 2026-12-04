@@ -9,6 +9,7 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
@@ -19,8 +20,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 
 /**
- * Gemini Material 3 Bottom Sheet helper — replaces legacy Holo AlertDialog with
- * 28dp rounded opaque Material 3 sheets matching Gemini Android's exact palette.
+ * Gemini Material 3 Bottom Sheet helper — neutral Gemini monochrome palette with
+ * real swipe-down-to-dismiss drag gesture on the handle/header area.
  */
 object GeminiSheetHelper {
     data class Palette(
@@ -47,24 +48,24 @@ object GeminiSheetHelper {
                 surfaceHigh = Color.parseColor("#333537"),
                 textPrimary = Color.parseColor("#E3E3E3"),
                 textSecondary = Color.parseColor("#9AA0A6"),
-                primary = Color.parseColor("#A8C7FA"),
-                primaryContainer = Color.parseColor("#004A77"),
-                onPrimaryContainer = Color.parseColor("#C2E7FF"),
-                outline = Color.parseColor("#444746"),
+                primary = Color.parseColor("#E3E3E3"),
+                primaryContainer = Color.parseColor("#E3E3E3"),
+                onPrimaryContainer = Color.parseColor("#131314"),
+                outline = Color.parseColor("#3C4043"),
                 danger = Color.parseColor("#F28B82"),
             )
         } else {
             Palette(
                 dark = false,
                 surface = Color.parseColor("#FFFFFF"),
-                surfaceContainer = Color.parseColor("#F0F4F9"),
-                surfaceHigh = Color.parseColor("#E9EEF6"),
+                surfaceContainer = Color.parseColor("#F4F4F4"),
+                surfaceHigh = Color.parseColor("#E8EAED"),
                 textPrimary = Color.parseColor("#1F1F1F"),
                 textSecondary = Color.parseColor("#5F6368"),
-                primary = Color.parseColor("#0B57D0"),
-                primaryContainer = Color.parseColor("#D3E3FD"),
-                onPrimaryContainer = Color.parseColor("#041E49"),
-                outline = Color.parseColor("#DDE3EA"),
+                primary = Color.parseColor("#1F1F1F"),
+                primaryContainer = Color.parseColor("#1F1F1F"),
+                onPrimaryContainer = Color.parseColor("#FFFFFF"),
+                outline = Color.parseColor("#E0E2E5"),
                 danger = Color.parseColor("#B3261E"),
             )
         }
@@ -84,20 +85,73 @@ object GeminiSheetHelper {
         val dialog = Dialog(activity)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
 
-        val root = LinearLayout(activity).apply {
+        var dragStartY = 0f
+        var dragging = false
+        val touchSlop = android.view.ViewConfiguration.get(activity).scaledTouchSlop.toFloat()
+        val dismissThreshold = dp(activity, 72f).toFloat()
+        var scrollRef: ScrollView? = null
+
+        val root = object : LinearLayout(activity) {
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        dragStartY = ev.rawY
+                        dragging = false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dy = ev.rawY - dragStartY
+                        val atTop = (scrollRef?.scrollY ?: 0) <= 0
+                        if (atTop && dy > touchSlop) {
+                            dragging = true
+                            return true
+                        }
+                    }
+                }
+                return super.onInterceptTouchEvent(ev)
+            }
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        dragStartY = event.rawY
+                        dragging = true
+                        return true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dy = (event.rawY - dragStartY).coerceAtLeast(0f)
+                        translationY = dy
+                        return true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        dragging = false
+                        if (translationY >= dismissThreshold) {
+                            animate()
+                                .translationY(height.toFloat().coerceAtLeast(600f))
+                                .setDuration(160L)
+                                .withEndAction { runCatching { dialog.dismiss() } }
+                                .start()
+                        } else {
+                            animate().translationY(0f).setDuration(160L).start()
+                        }
+                        return true
+                    }
+                }
+                return super.onTouchEvent(event)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 setColor(p.surface)
                 val r = dp(activity, 28f).toFloat()
                 cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
             }
-            setPadding(dp(activity, 22f), dp(activity, 12f), dp(activity, 22f), dp(activity, 26f))
+            setPadding(dp(activity, 22f), dp(activity, 10f), dp(activity, 22f), dp(activity, 26f))
         }
 
-        // Material 3 drag handle pill
         val handle = View(activity).apply {
             layoutParams = LinearLayout.LayoutParams(dp(activity, 36f), dp(activity, 4f)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(activity, 2f)
                 bottomMargin = dp(activity, 16f)
             }
             background = GradientDrawable().apply {
@@ -138,7 +192,7 @@ object GeminiSheetHelper {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             )
             isVerticalScrollBarEnabled = false
-        }
+        }.also { scrollRef = it }
         val body = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = ViewGroup.LayoutParams(
@@ -159,6 +213,7 @@ object GeminiSheetHelper {
             setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
             setDimAmount(0.45f)
             addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            @Suppress("DEPRECATION")
             setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         }
         dialog.show()
@@ -265,7 +320,7 @@ object GeminiSheetHelper {
             addView(TextView(activity).apply {
                 text = trailing
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(p.primary)
+                setTextColor(p.textSecondary)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             })
         }

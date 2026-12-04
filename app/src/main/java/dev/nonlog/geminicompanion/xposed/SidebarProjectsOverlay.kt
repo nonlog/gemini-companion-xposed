@@ -104,8 +104,8 @@ class SidebarProjectsOverlay(
     }
 
     private fun sidebarBgColor(): Int {
-        // Exact neutral Gemini Android navigation drawer surface (#F2F0F0 light / #1E1F20 dark)
-        return if (isDarkTheme()) Color.parseColor("#1E1F20") else Color.parseColor("#F2F0F0")
+        // Exact Gemini Android navigation drawer surface (#FFFFFF light / #131314 dark)
+        return if (isDarkTheme()) Color.parseColor("#131314") else Color.parseColor("#FFFFFF")
     }
 
     private var lastDrawerTopPx: Int = 0
@@ -204,25 +204,25 @@ class SidebarProjectsOverlay(
         val section = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(sidebarBgColor())
-            setPadding(dp(28f), dp(6f), dp(22f), dp(4f))
+            setPadding(dp(24f), dp(4f), dp(20f), dp(4f))
             elevation = 0f
-            isClickable = true // Prevent touches from passing through to hidden Notebooks rows
+            isClickable = true
         }
 
-        // Native-matched section header ("Projects" + subtle "+" & "⋯")
+        // Native-matched section header ("Projects" matching "All" / "Notebooks" 15sp muted gray)
         val header = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(4f) }
+            ).apply { bottomMargin = dp(6f) }
         }
 
         val titleTv = TextView(activity).apply {
             text = "Projects"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
             setTextColor(mutedText)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -292,15 +292,15 @@ class SidebarProjectsOverlay(
             }
             newRow.addView(TextView(activity).apply {
                 text = "+"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
                 setTextColor(textPrimary)
-                layoutParams = LinearLayout.LayoutParams(dp(26f), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = dp(14f)
+                layoutParams = LinearLayout.LayoutParams(dp(28f), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(16f)
                 }
             })
             newRow.addView(TextView(activity).apply {
                 text = "New project"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                 setTextColor(textPrimary)
             })
             list.addView(newRow)

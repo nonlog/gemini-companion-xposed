@@ -70,29 +70,29 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 private val GeminiLightColors = lightColorScheme(
-    primary = Color(0xFF0B57D0),
+    primary = Color(0xFF1F1F1F),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFD3E3FD),
-    onPrimaryContainer = Color(0xFF041E49),
-    secondary = Color(0xFF00639B),
-    secondaryContainer = Color(0xFFC2E7FF),
-    onSecondaryContainer = Color(0xFF001D35),
-    background = Color(0xFFF8F9FA),
+    primaryContainer = Color(0xFFEDEDED),
+    onPrimaryContainer = Color(0xFF1F1F1F),
+    secondary = Color(0xFF5F6368),
+    secondaryContainer = Color(0xFFF4F4F4),
+    onSecondaryContainer = Color(0xFF1F1F1F),
+    background = Color(0xFFFFFFFF),
     onBackground = Color(0xFF1F1F1F),
-    surface = Color(0xFFFFFFFF),
+    surface = Color(0xFFF8F9FA),
     onSurface = Color(0xFF1F1F1F),
-    surfaceVariant = Color(0xFFF0F4F9),
+    surfaceVariant = Color(0xFFF2F2F2),
     onSurfaceVariant = Color(0xFF5F6368),
-    outline = Color(0xFFDDE3EA),
-    outlineVariant = Color(0xFFE8EAED),
+    outline = Color(0xFFE0E2E5),
+    outlineVariant = Color(0xFFECEEF0),
 )
 
 private val GeminiDarkColors = darkColorScheme(
-    primary = Color(0xFFA8C7FA),
-    onPrimary = Color(0xFF062E6F),
-    primaryContainer = Color(0xFF004A77),
-    onPrimaryContainer = Color(0xFFC2E7FF),
-    secondary = Color(0xFF7CACF8),
+    primary = Color(0xFFE3E3E3),
+    onPrimary = Color(0xFF131314),
+    primaryContainer = Color(0xFF282A2C),
+    onPrimaryContainer = Color(0xFFE3E3E3),
+    secondary = Color(0xFF9AA0A6),
     secondaryContainer = Color(0xFF282A2C),
     onSecondaryContainer = Color(0xFFE3E3E3),
     background = Color(0xFF131314),
@@ -101,7 +101,7 @@ private val GeminiDarkColors = darkColorScheme(
     onSurface = Color(0xFFE3E3E3),
     surfaceVariant = Color(0xFF282A2C),
     onSurfaceVariant = Color(0xFF9AA0A6),
-    outline = Color(0xFF444746),
+    outline = Color(0xFF3C4043),
     outlineVariant = Color(0xFF2D2E30),
 )
 
@@ -295,10 +295,24 @@ class SettingsActivity : ComponentActivity() {
                     modifier = Modifier
                         .size(44.dp)
                         .clip(RoundedCornerShape(14.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                        .background(Color(0xFF1A73E8)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    GeminiSparkleLogo(modifier = Modifier.size(26.dp))
+                    Canvas(modifier = Modifier.size(26.dp)) {
+                        val w = size.width
+                        val h = size.height
+                        val cx = w / 2f
+                        val cy = h / 2f
+                        val path = Path().apply {
+                            moveTo(cx, 0f)
+                            cubicTo(cx, cy * 0.56f, w - cx * 0.56f, cy, w, cy)
+                            cubicTo(w - cx * 0.56f, cy, cx, h - cy * 0.56f, cx, h)
+                            cubicTo(cx, h - cy * 0.56f, cx * 0.56f, cy, 0f, cy)
+                            cubicTo(cx * 0.56f, cy, cx, cy * 0.56f, cx, 0f)
+                            close()
+                        }
+                        drawPath(path = path, color = Color.White)
+                    }
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Row(
@@ -316,7 +330,7 @@ class SettingsActivity : ComponentActivity() {
                             color = MaterialTheme.colorScheme.primaryContainer,
                         ) {
                             Text(
-                                text = "v0.2.0",
+                                text = "v0.2.1",
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,

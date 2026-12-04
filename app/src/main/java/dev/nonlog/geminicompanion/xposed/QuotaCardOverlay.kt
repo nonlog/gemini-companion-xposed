@@ -146,12 +146,18 @@ class QuotaCardOverlay(
             else -> drawerTop + drawerH - dp(44f)
         }
 
-        val gapWidth = (settingsLeft - profileRight).coerceAtLeast(dp(90f))
-        val badgeW = badge.measuredWidth.takeIf { it > 0 } ?: dp(112f)
-        val badgeH = badge.measuredHeight.takeIf { it > 0 } ?: dp(34f)
+        badge.measure(
+            View.MeasureSpec.makeMeasureSpec(drawerW, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(drawerH, View.MeasureSpec.AT_MOST),
+        )
+        val badgeW = badge.measuredWidth.coerceAtLeast(dp(106f))
+        val badgeH = badge.measuredHeight.coerceAtLeast(dp(34f))
 
-        val targetLeft = ((profileRight - drawerLeft) + (gapWidth - badgeW) / 2)
-            .coerceAtLeast(profileRight - drawerLeft + dp(10f))
+        val gapLeft = (profileRight - drawerLeft) + dp(14f)
+        val gapRight = (settingsLeft - drawerLeft) - dp(16f)
+        val availableGap = (gapRight - gapLeft).coerceAtLeast(badgeW)
+        val targetLeft = (gapLeft + (availableGap - badgeW) / 2)
+            .coerceIn(gapLeft, (gapRight - badgeW).coerceAtLeast(gapLeft))
         val targetTop = (centerYScreen - drawerTop - badgeH / 2)
             .coerceIn(dp(120f), drawerH - badgeH - dp(22f))
 
