@@ -45,7 +45,6 @@ class SidebarProjectsOverlay(
             IconOption(1, "Folder"),
             IconOption(12, "Code"),
             IconOption(14, "Research"),
-            IconOption(4, "Work"),
             IconOption(6, "Finance"),
             IconOption(19, "Star"),
         )
@@ -59,6 +58,9 @@ class SidebarProjectsOverlay(
     private var latestCurrentChatTitle: String = ""
     private var latestCurrentConvId: String = ""
     private var lastAutoSyncAt: Long = 0L
+    private var pendingNewChatProjectId: String? = null
+    private var pendingNewChatFromConvId: String = ""
+    private var pendingNewChatAt: Long = 0L
 
     fun updateCurrentChatContext(convId: String?, title: String?) {
         if (!convId.isNullOrBlank()) latestCurrentConvId = ProjectStoreState.normalizeConvId(convId)
@@ -85,6 +87,19 @@ class SidebarProjectsOverlay(
         }
         if (NativeRobinHooks.activeChatTitle.isNotBlank()) {
             latestCurrentChatTitle = NativeRobinHooks.activeChatTitle
+        }
+
+        val targetProjId = pendingNewChatProjectId
+        if (targetProjId != null) {
+            if (System.currentTimeMillis() - pendingNewChatAt > 10 * 60_000L) {
+                pendingNewChatProjectId = null
+            } else if (latestCurrentConvId.isNotBlank() && latestCurrentConvId != pendingNewChatFromConvId) {
+                pendingNewChatProjectId = null
+                val updated = CompanionBridge.loadProjects(activity)
+                    .assignChat(targetProjId, latestCurrentConvId, latestCurrentChatTitle.ifBlank { "New chat" })
+                CompanionBridge.saveProjects(activity, updated)
+                notifyProjectsMutated(triggerSync = true)
+            }
         }
 
         maybeAutoSyncWebDav(settings)
@@ -358,9 +373,33 @@ class SidebarProjectsOverlay(
         }
     }
 
+    private fun startNewChatInProject(proj: ProjectFolder) {
+        pendingNewChatProjectId = proj.id
+        pendingNewChatFromConvId = NativeRobinHooks.activeConvId
+        pendingNewChatAt = System.currentTimeMillis()
+        val clicked = UiNodeInspector.clickSidebarChatByTitle(cachedDrawerContainer, "New chat") ||
+            UiNodeInspector.clickSidebarChatByTitle(cachedDrawerContainer, "新对话")
+        if (clicked) {
+            Toast.makeText(activity, "New chat will be saved to ${proj.name}", Toast.LENGTH_SHORT).show()
+        } else {
+            runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://gemini.google.com/app")).apply {
+                    setPackage("com.google.android.googlequicksearchbox")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activity.startActivity(intent)
+                Toast.makeText(activity, "New chat will be saved to ${proj.name}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     private fun showFolderOptionsSheet(proj: ProjectFolder) {
         GeminiSheetHelper.showBottomSheet(activity, proj.name, "${proj.items.size} conversations") { sheet, body, p ->
-            body.addView(GeminiSheetHelper.makeSheetListRow(activity, "Add or remove chats", p, highlighted = true) {
+            body.addView(GeminiSheetHelper.makeSheetListRow(activity, "New chat in ${proj.name}", p, highlighted = true) {
+                sheet.dismiss()
+                startNewChatInProject(proj)
+            })
+            body.addView(GeminiSheetHelper.makeSheetListRow(activity, "Add or remove chats", p) {
                 sheet.dismiss()
                 showAddChatsSheet(proj)
             })

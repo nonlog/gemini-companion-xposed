@@ -336,7 +336,7 @@ class SettingsActivity : ComponentActivity() {
                             color = MaterialTheme.colorScheme.primaryContainer,
                         ) {
                             Text(
-                                text = "v0.4.0",
+                                text = "v0.4.1",
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Medium,

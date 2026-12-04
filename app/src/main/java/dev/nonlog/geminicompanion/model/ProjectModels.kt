@@ -216,14 +216,15 @@ data class ProjectStoreState(
                     val collapsed = po.optBoolean("collapsed", false)
                     val icon = po.optString("icon", "").trim()
                     val defaultIconId = when (icon.lowercase(Locale.US)) {
-                        "code", "terminal", "bolt" -> 12
-                        "science", "book", "lightbulb" -> 14
-                        "work", "desktop", "server", "dns" -> 4
+                        "code", "terminal", "server", "database", "bug", "wrench" -> 12
+                        "science", "bolt", "cpu", "book", "lightbulb", "search" -> 14
                         "payments" -> 6
-                        "star", "sparkle", "rocket" -> 19
+                        "star", "sparkle", "rocket", "palette", "music", "flag" -> 19
                         else -> 1
                     }
-                    val iconId = po.optInt("iconId", defaultIconId).coerceIn(1, 19)
+                    val rawIconId = po.optInt("iconId", defaultIconId).coerceIn(1, 19)
+                    // Avoid filled-black briefcase (id 4); normalize to clean outlined icon
+                    val iconId = if (rawIconId == 4) defaultIconId else rawIconId
                     val itemsArr = po.optJSONArray("items")
                     val items = mutableListOf<ProjectChatItem>()
                     val seenConvs = mutableSetOf<String>()

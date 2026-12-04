@@ -34,7 +34,7 @@ class GeminiCompanionEntry : XposedModule() {
             val remote = m.invoke(this, dev.nonlog.geminicompanion.storage.CompanionProvider.PREFS_NAME) as? android.content.SharedPreferences
             CompanionBridge.setRemotePreferences(remote)
         }
-        log(Log.INFO, TAG, "Loaded Gemini Companion v0.4.0 in process=$currentProcessName api=$apiVersion")
+        log(Log.INFO, TAG, "Loaded Gemini Companion v0.4.1 in process=$currentProcessName api=$apiVersion")
     }
 
     override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
