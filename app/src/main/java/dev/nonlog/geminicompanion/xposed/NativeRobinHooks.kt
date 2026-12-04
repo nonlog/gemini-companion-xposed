@@ -36,12 +36,12 @@ import kotlin.math.roundToInt
  */
 object NativeRobinHooks {
     private const val TAG = "GeminiCompanion"
-    private const val MOVE_TO_PROJECT_BTN_ID = 2131430542
-    private const val REMOVE_FROM_PROJECT_BTN_ID = 2131430537
-    private const val PROJECTS_TITLE_RES_ID = 2132088636
-    private const val MOVE_TO_PROJECT_TEXT_RES_ID = 2132083504
-    private const val MOVE_TO_PROJECT_ICON_RES_ID = 2131231573
-    private const val REMOVE_FROM_PROJECT_TEXT_RES_ID = 2132083507
+    private const val MOVE_TO_PROJECT_BTN_ID = 2131430500
+    private const val REMOVE_FROM_PROJECT_BTN_ID = 2131430495
+    private const val PROJECTS_TITLE_RES_ID = 2132088725
+    private const val MOVE_TO_PROJECT_TEXT_RES_ID = 2132083510
+    private const val MOVE_TO_PROJECT_ICON_RES_ID = 2131231574
+    private const val REMOVE_FROM_PROJECT_TEXT_RES_ID = 2132083513
     private const val REMOVE_FROM_PROJECT_ICON_RES_ID = 2131232566
     private const val USAGE_LIMITS_VM_CLASS =
         "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.usagelimits.UsageLimitsViewModel"
@@ -396,36 +396,30 @@ object NativeRobinHooks {
 
     private fun installSideNavHooks(module: XposedModule, cl: ClassLoader) {
         runCatching {
-            val ckwyClass = Class.forName("ckwy", false, cl)
-            val ckvqClass = Class.forName("ckvq", false, cl)
-            val ckuyClass = Class.forName("ckuy", false, cl)
-            val ckupClass = Class.forName("ckup", false, cl)
-            val ckuoClass = Class.forName("ckuo", false, cl)
-            val ckunClass = Class.forName("ckun", false, cl)
-            val ckuvClass = Class.forName("ckuv", false, cl)
-            val ckuwClass = Class.forName("ckuw", false, cl)
-            val ckutClass = Class.forName("ckut", false, cl)
-            val ckurClass = Class.forName("ckur", false, cl)
-            val gtakClass = Class.forName("gtak", false, cl)
-            val gtglClass = Class.forName("gtgl", false, cl)
-            val hvudClass = Class.forName("hvud", false, cl)
+            val ckwyClass = Class.forName("clpm", false, cl)
+            val ckvqClass = Class.forName("cloc", false, cl)
+            val ckuyClass = Class.forName("clnj", false, cl)
+            val ckupClass = Class.forName("clna", false, cl)
+            val ckuoClass = Class.forName("clmz", false, cl)
+            val ckunClass = Class.forName("clmy", false, cl)
+            val ckuvClass = Class.forName("clng", false, cl)
+            val ckuwClass = Class.forName("clnh", false, cl)
+            val ckutClass = Class.forName("clne", false, cl)
+            val ckurClass = Class.forName("clnc", false, cl)
+            val gtakClass = Class.forName("guxr", false, cl)
+            val gtglClass = Class.forName("gvdr", false, cl)
+            val hvudClass = Class.forName("hxsm", false, cl)
             val hvudUnit = hvudClass.getDeclaredField("a").apply { isAccessible = true }.get(null)
 
             // Compose MutableState in Google App's ClassLoader for instant recomposition
             runCatching {
-                val hsfClass = Class.forName("hsf", false, cl)
-                val stateObj = runCatching {
-                    val hviClass = Class.forName("hvi", false, cl)
-                    val hwbClass = Class.forName("hwb", false, cl)
-                    val structuralPolicy = hwbClass.getDeclaredField("a").apply { isAccessible = true }.get(null)
-                    val ctor = hviClass.declaredConstructors.first { it.parameterCount == 2 }.apply { isAccessible = true }
-                    ctor.newInstance(Integer.valueOf(0), structuralPolicy)
-                }.getOrElse {
-                    val iClass = Class.forName("i", false, cl)
-                    iClass.getDeclaredMethod("av").apply { isAccessible = true }.invoke(null)!!
-                }
-                val getter = hsfClass.getMethod("dE").apply { isAccessible = true }
-                val setter = hsfClass.getMethod("j", Any::class.java).apply { isAccessible = true }
+                val hviClass = Class.forName("hvn", false, cl)
+                val hwbClass = Class.forName("hwg", false, cl)
+                val structuralPolicy = hwbClass.getDeclaredField("a").apply { isAccessible = true }.get(null)
+                val ctor = hviClass.declaredConstructors.first { it.parameterCount == 2 }.apply { isAccessible = true }
+                val stateObj = ctor.newInstance(Integer.valueOf(0), structuralPolicy)
+                val getter = hviClass.getMethod("dE").apply { isAccessible = true }
+                val setter = hviClass.getMethod("j", Any::class.java).apply { isAccessible = true }
                 composeRevisionState = stateObj
                 stateGetMethod = getter
                 stateSetMethod = setter
@@ -435,35 +429,35 @@ object NativeRobinHooks {
             }
 
             val ckvqFieldA = ckvqClass.getDeclaredField("a").apply { isAccessible = true }
-            val ckvqCtor = ckvqClass.declaredConstructors.first { it.parameterCount == 35 }.apply { isAccessible = true }
+            val ckvqCtor = ckvqClass.declaredConstructors.first { it.parameterCount == 36 }.apply { isAccessible = true }
             val ckvqParamFieldNames = arrayOf(
                 "a", "b", "c", "d", "e", "f", "g", "h", "i", "j",
                 "k", "l", "m", "n", "o", "p", "q", "r", "s", "t",
-                "u", "w", "x", "y", "z", "A", "B", "C", "D", "E",
-                "F", "G", "H", "J", "I",
+                "u", "v", "w", "x", "z", "A", "B", "C", "D", "E",
+                "F", "G", "H", "I", "K", "J",
             )
             val ckvqOrderedFields: Array<Field> = ckvqParamFieldNames.map { name ->
                 ckvqClass.getDeclaredField(name).apply { isAccessible = true }
             }.toTypedArray()
 
-            val ckuyParamFieldNames = arrayOf("a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n")
+            val ckuyParamFieldNames = arrayOf("a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p")
             val ckuyOrderedFields: Array<Field> = ckuyParamFieldNames.map { name ->
                 ckuyClass.getDeclaredField(name).apply { isAccessible = true }
             }.toTypedArray()
-            val ckuyCtor = ckuyClass.declaredConstructors.first { it.parameterCount == 14 }.apply { isAccessible = true }
+            val ckuyCtor = ckuyClass.declaredConstructors.first { it.parameterCount == 16 }.apply { isAccessible = true }
 
             val ckupFieldA = ckupClass.getDeclaredField("a").apply { isAccessible = true }
             val ckupFieldB = ckupClass.getDeclaredField("b").apply { isAccessible = true }
             val ckupFieldD = ckupClass.getDeclaredField("d").apply { isAccessible = true }
             val ckupCtor7 = ckupClass.declaredConstructors.first { it.parameterCount == 7 }.apply { isAccessible = true }
 
-            // ckun.q = NEW_SUPERPROJECT ("+ New project")
+            // clmy.q = NEW_SUPERPROJECT ("+ New project")
             val newProjectEnum = ckunClass.getDeclaredField("q").apply { isAccessible = true }.get(null)
             val ckuoCtor12 = ckuoClass.declaredConstructors.first {
                 it.parameterCount == 12 && it.parameterTypes[0] == ckunClass && it.parameterTypes[7] != String::class.java
             }.apply { isAccessible = true }
             val ckuoFieldA = ckuoClass.getDeclaredField("a").apply { isAccessible = true }
-            val ckvgClassRef = runCatching { Class.forName("ckvg", false, cl) }.getOrNull()
+            val ckvgClassRef = runCatching { Class.forName("clnp", false, cl) }.getOrNull()
             val ckvgInvokeRef = ckvgClassRef?.declaredMethods?.firstOrNull {
                 it.name == "a" && it.parameterCount == 1
             }?.apply { isAccessible = true }
@@ -549,9 +543,9 @@ object NativeRobinHooks {
                 return builderClass.getMethod("build").invoke(builder)!!
             }
 
-            // 1. Hook ckwy.g(ckvq, hoy, int)
+            // 1. Hook clpm.f(cloc, hpd, int)
             val gMethod = ckwyClass.declaredMethods.first {
-                it.name == "g" && it.parameterCount == 3 && it.parameterTypes[0] == ckvqClass
+                it.parameterCount == 3 && it.parameterTypes[0] == ckvqClass
             }.apply { isAccessible = true }
 
             module.hook(gMethod)
@@ -645,7 +639,7 @@ object NativeRobinHooks {
                         val (settings, projState) = pair
                         if (!settings.enabled || !settings.projectsEnabled) {
                             if (inCkuy !== origCkuy) {
-                                val restoredArgs = Array(35) { i ->
+                                val restoredArgs = Array(ckvqOrderedFields.size) { i ->
                                     if (i == 0) origCkuy else ckvqOrderedFields[i].get(origCkvq)
                                 }
                                 return@intercept chain.proceed(arrayOf(ckvqCtor.newInstance(*restoredArgs), chain.getArg(1), chain.getArg(2)))
@@ -716,12 +710,23 @@ object NativeRobinHooks {
                         }
 
                         val ctx = appContext
-                        val titleResId = if (ctx != null && runCatching { ctx.getString(PROJECTS_TITLE_RES_ID).isNotBlank() }.getOrDefault(false)) {
-                            PROJECTS_TITLE_RES_ID
-                        } else {
-                            bodyList.firstOrNull { it != null && it.javaClass == ckupClass && ckupFieldA.get(it) == "notebooks" }
-                                ?.let { ckupFieldB.getInt(it) } ?: PROJECTS_TITLE_RES_ID
-                        }
+                        val namedProjectsResId = ctx?.resources?.getIdentifier(
+                            "assistant_robin_side_nav_projects_title",
+                            "string",
+                            ctx.packageName,
+                        )?.takeIf { it != 0 }
+                            ?: ctx?.resources?.getIdentifier(
+                                "assistant_robin_side_nav_superprojects_title",
+                                "string",
+                                ctx.packageName,
+                            )?.takeIf { it != 0 }
+                        val titleResId = namedProjectsResId
+                            ?: if (ctx != null && runCatching { ctx.getString(PROJECTS_TITLE_RES_ID).equals("Projects", ignoreCase = true) }.getOrDefault(false)) {
+                                PROJECTS_TITLE_RES_ID
+                            } else {
+                                bodyList.firstOrNull { it != null && it.javaClass == ckupClass && ckupFieldA.get(it) == "notebooks" }
+                                    ?.let { ckupFieldB.getInt(it) } ?: PROJECTS_TITLE_RES_ID
+                            }
 
                         val projectsHeader = ckupCtor7.newInstance(
                             "projects",
@@ -781,12 +786,12 @@ object NativeRobinHooks {
                             }
                         }
 
-                        val ckuyArgs = Array(14) { i ->
+                        val ckuyArgs = Array(ckuyOrderedFields.size) { i ->
                             if (i == 1) newBody else ckuyOrderedFields[i].get(origCkuy)
                         }
                         val newCkuy = ckuyCtor.newInstance(*ckuyArgs)
                         originalCkuyMap[newCkuy] = origCkuy
-                        val ckvqArgs = Array(35) { i ->
+                        val ckvqArgs = Array(ckvqOrderedFields.size) { i ->
                             if (i == 0) newCkuy else ckvqOrderedFields[i].get(origCkvq)
                         }
                         val newCkvq = ckvqCtor.newInstance(*ckvqArgs)
@@ -798,9 +803,9 @@ object NativeRobinHooks {
                     chain.proceed()
                 }
 
-            // 2. Hook ckvg.a(Object) -> QuickLink click ("+ New project")
+            // 2. Hook clnp.a(Object) -> QuickLink click ("+ New project")
             runCatching {
-                val ckvgClass = Class.forName("ckvg", false, cl)
+                val ckvgClass = Class.forName("clnp", false, cl)
                 val ckvgInvoke = ckvgClass.declaredMethods.first { it.name == "a" && it.parameterCount == 1 }.apply {
                     isAccessible = true
                 }
@@ -822,13 +827,13 @@ object NativeRobinHooks {
                         chain.proceed()
                     }
             }.onFailure { t ->
-                xlog(Log.WARN, "ckvg.a hook skipped: ${t.message}")
+                xlog(Log.WARN, "clnp.a hook skipped: ${t.message}")
             }
 
-            // 3. Hook cktm.g(gtak, boolean) -> Project folder tap & cktm.h(gtgl, boolean) -> Expanded chat tap
-            val cktmClass = Class.forName("cktm", false, cl)
+            // 3. Hook cllx.i(guxr, boolean) -> Project folder tap & cllx.j(gvdr, boolean) -> Expanded chat tap
+            val cktmClass = Class.forName("cllx", false, cl)
             val cktmG = cktmClass.declaredMethods.first {
-                it.name == "g" && it.parameterCount == 2 && it.parameterTypes[0] == gtakClass
+                it.parameterCount == 2 && it.parameterTypes[0] == gtakClass && it.parameterTypes[1] == Boolean::class.javaPrimitiveType
             }.apply { isAccessible = true }
             module.hook(cktmG)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -844,7 +849,7 @@ object NativeRobinHooks {
                 }
 
             val cktmH = cktmClass.declaredMethods.first {
-                it.name == "h" && it.parameterCount == 2 && it.parameterTypes[0] == gtglClass
+                it.parameterCount == 2 && it.parameterTypes[0] == gtglClass && it.parameterTypes[1] == Boolean::class.javaPrimitiveType
             }.apply { isAccessible = true }
             module.hook(cktmH)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -876,9 +881,9 @@ object NativeRobinHooks {
                     chain.proceed()
                 }
 
-            // 3b. Hook cktm.j(gtgl) -> Conversation long-press sheet opener (unwraps synthetic Project items & records target)
+            // 3b. Hook cllx.l(gvdr) -> Conversation long-press sheet opener (unwraps synthetic Project items & records target)
             val cktmJ = cktmClass.declaredMethods.firstOrNull {
-                it.name == "j" && it.parameterCount == 1 && it.parameterTypes[0] == gtglClass
+                it.parameterCount == 1 && it.parameterTypes[0] == gtglClass
             }?.apply { isAccessible = true }
             if (cktmJ != null) {
                 module.hook(cktmJ)
@@ -916,22 +921,17 @@ object NativeRobinHooks {
                     }
             }
 
-            // 4. Hook cktq.a(Object) -> Section collapse ($cid == 12) & Project folder long-press ($cid == 18)
-            val cktqClass = Class.forName("cktq", false, cl)
-            val cktqCidField = cktqClass.declaredFields.first { it.type == Int::class.javaPrimitiveType }.apply {
-                isAccessible = true
-            }
+            // 4. Hook clmb.a(Object) -> Section collapse ("projects") & Project folder long-press (clng)
+            val cktqClass = Class.forName("clmb", false, cl)
             val cktqInvoke = cktqClass.declaredMethods.first { it.name == "a" && it.parameterCount == 1 }.apply {
                 isAccessible = true
             }
             module.hook(cktqInvoke)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
-                    val thisObj = chain.thisObject
                     val arg = chain.getArg(0)
-                    if (thisObj != null && arg != null) {
-                        val cid = cktqCidField.getInt(thisObj)
-                        if (cid == 12 && arg == "projects") {
+                    if (arg != null) {
+                        if (arg == "projects") {
                             val ctx = appContext
                             if (ctx != null) {
                                 val cur = CompanionBridge.loadProjects(ctx)
@@ -939,7 +939,7 @@ object NativeRobinHooks {
                                 notifyStateChanged(ctx)
                                 return@intercept hvudUnit
                             }
-                        } else if (cid == 18 && arg.javaClass == ckuvClass) {
+                        } else if (arg.javaClass == ckuvClass) {
                             val gtak = ckuvFieldB.get(arg)
                             val id = if (gtak != null) gtakFieldC.get(gtak) as? String else null
                             if (id != null && id.startsWith("gxu_proj_")) {
@@ -952,17 +952,16 @@ object NativeRobinHooks {
                     chain.proceed()
                 }
 
-            // 5. Hook clbu.<init> + bmdv.<init> -> Render all 63 deduplicated 960x960 vector icons natively via Compose PainterIcon (`blvy`)!
+            // 5. Hook clum.<init> + blzx.h -> Render all 63 deduplicated 960x960 vector icons natively via Compose PainterIcon (`blys`)!
             runCatching {
-                val bmdvClass = Class.forName("bmdv", false, cl)
-                val blvzClass = Class.forName("blvz", false, cl)
-                val blvyClass = Class.forName("blvy", false, cl)
-                val iojClass = Class.forName("ioj", false, cl)
-                val ityClass = Class.forName("ity", false, cl)
+                val blzxClass = Class.forName("blzx", false, cl)
+                val blywClass = Class.forName("blyw", false, cl)
+                val blvzClass = Class.forName("blyt", false, cl)
+                val blvyClass = Class.forName("blys", false, cl)
+                val iojClass = Class.forName("ion", false, cl)
+                val ityClass = Class.forName("iuc", false, cl)
 
                 val blvzFieldA = blvzClass.getDeclaredField("a").apply { isAccessible = true }
-                val bmdvFieldK = bmdvClass.getDeclaredField("k").apply { isAccessible = true }
-                val bmdvFieldL = bmdvClass.getDeclaredField("l").apply { isAccessible = true }
                 val iojCtor = iojClass.getDeclaredConstructor(android.graphics.Bitmap::class.java).apply { isAccessible = true }
                 val ityCtor = ityClass.declaredConstructors.first {
                     it.parameterCount == 2 && it.parameterTypes[1] == Long::class.javaPrimitiveType
@@ -989,36 +988,34 @@ object NativeRobinHooks {
                     return painterIcon
                 }
 
-                val bmdvCtor = bmdvClass.declaredConstructors.first { it.parameterCount >= 15 }.apply { isAccessible = true }
-                module.hook(bmdvCtor)
+                val blzxMethodH = blzxClass.declaredMethods.first { m ->
+                    m.name == "h" && m.parameterCount == 7 && m.parameterTypes[0] == blywClass
+                }.apply { isAccessible = true }
+                module.hook(blzxMethodH)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
-                        val res = chain.proceed()
-                        runCatching {
-                            val thisObj = chain.thisObject ?: return@runCatching
-                            val kVal = bmdvFieldK.get(thisObj) ?: return@runCatching
-                            if (kVal.javaClass == blvzClass) {
-                                val resId = blvzFieldA.getInt(kVal)
-                                if (resId <= ProjectIconCatalog.SYNTHETIC_BASE_ID) {
-                                    val painterIcon = buildComposePainterIcon(resId)
-                                    if (painterIcon != null) {
-                                        bmdvFieldK.set(thisObj, painterIcon)
-                                        bmdvFieldL.set(thisObj, painterIcon)
-                                    }
+                        val iconArg = chain.getArg(0)
+                        if (iconArg != null && iconArg.javaClass == blvzClass) {
+                            val resId = runCatching { blvzFieldA.getInt(iconArg) }.getOrDefault(0)
+                            if (resId <= ProjectIconCatalog.SYNTHETIC_BASE_ID) {
+                                val painterIcon = runCatching { buildComposePainterIcon(resId) }.getOrNull()
+                                if (painterIcon != null) {
+                                    val newArgs = Array(7) { idx -> if (idx == 0) painterIcon else chain.getArg(idx) }
+                                    return@intercept chain.proceed(newArgs)
                                 }
                             }
                         }
-                        res
+                        chain.proceed()
                     }
                 isComposePainterIconHookActive = true
-                xlog(Log.INFO, "Installed bmdv Compose PainterIcon vector hook (63 icons)")
+                xlog(Log.INFO, "Installed blzx.h Compose PainterIcon vector hook (63 icons)")
             }.onFailure { t ->
                 isComposePainterIconHookActive = false
-                xlog(Log.WARN, "bmdv PainterIcon hook skipped, falling back to host folder drawable: ${t.message}")
+                xlog(Log.WARN, "blzx.h PainterIcon hook skipped, falling back to host folder drawable: ${t.message}")
             }
 
             runCatching {
-                val clbuClass = Class.forName("clbu", false, cl)
+                val clbuClass = Class.forName("clum", false, cl)
                 val clbuCtor = clbuClass.declaredConstructors.first { ctor ->
                     ctor.parameterCount == 7 &&
                         ctor.parameterTypes[1] == ckuvClass &&
@@ -1041,9 +1038,9 @@ object NativeRobinHooks {
                         }
                         res
                     }
-                xlog(Log.INFO, "Installed clbu native icon ID override hook (63 icons)")
+                xlog(Log.INFO, "Installed clum native icon ID override hook (63 icons)")
             }.onFailure { t ->
-                xlog(Log.WARN, "clbu icon override hook skipped: ${t.message}")
+                xlog(Log.WARN, "clum icon override hook skipped: ${t.message}")
             }
 
             sideNavInstalled.set(true)
@@ -1060,14 +1057,14 @@ object NativeRobinHooks {
      */
     private fun installComposeThreadMenuHooks(module: XposedModule, cl: ClassLoader) {
         runCatching {
-            val clcaClass = Class.forName("clca", false, cl)
-            val clbxClass = Class.forName("clbx", false, cl)
-            val ckuwClass = Class.forName("ckuw", false, cl)
-            val ckvkClass = Class.forName("ckvk", false, cl)
-            val ckphClass = Class.forName("ckph", false, cl)
-            val ckpgClass = Class.forName("ckpg", false, cl)
-            val gtglClass = Class.forName("gtgl", false, cl)
-            val hvudClass = Class.forName("hvud", false, cl)
+            val clcaClass = Class.forName("clur", false, cl)
+            val clbxClass = Class.forName("cluo", false, cl)
+            val ckuwClass = Class.forName("clnh", false, cl)
+            val ckvkClass = Class.forName("clns", false, cl)
+            val ckphClass = Class.forName("clhv", false, cl)
+            val ckpgClass = Class.forName("clhu", false, cl)
+            val gtglClass = Class.forName("gvdr", false, cl)
+            val hvudClass = Class.forName("hxsm", false, cl)
             val hvudUnit = hvudClass.getDeclaredField("a").apply { isAccessible = true }.get(null)
 
             val ckpgMove = ckpgClass.getDeclaredField("d").apply { isAccessible = true }.get(null)
@@ -1258,14 +1255,14 @@ object NativeRobinHooks {
 
     private fun installThreadSheetHooks(module: XposedModule, cl: ClassLoader) {
         runCatching {
-            val ckppClass = Class.forName("ckpp", false, cl)
-            val ckpwClass = Class.forName("ckpw", false, cl)
-            val gtglClass = Class.forName("gtgl", false, cl)
+            val ckppClass = Class.forName("clid", false, cl)
+            val ckpwClass = Class.forName("clik", false, cl)
+            val gtglClass = Class.forName("gvdr", false, cl)
 
             val ckppMethodG = ckppClass.getMethod("G")
             val ckppDismiss = ckppClass.getMethod("dismissAllowingStateLoss")
-            val ckpwFieldC = ckpwClass.getDeclaredField("c").apply { isAccessible = true }
-            val ckpwFieldL = ckpwClass.getDeclaredField("l").apply { isAccessible = true }
+            val ckpwFieldC = ckpwClass.declaredFields.first { it.type == ckppClass }.apply { isAccessible = true }
+            val ckpwFieldL = ckpwClass.declaredFields.first { it.type == gtglClass }.apply { isAccessible = true }
             val gtglFieldE = gtglClass.getDeclaredField("e").apply { isAccessible = true }
             val gtglFieldF = gtglClass.getDeclaredField("f").apply { isAccessible = true }
 
@@ -1378,10 +1375,10 @@ object NativeRobinHooks {
                     res
                 }
 
-            // Hook ckps.a(Object) — the async coroutine state collector inside ckpp.onViewCreated that
-            // otherwise overwrites 2131430542 back to "Add to notebook" (or GONE on Task threads) and hides 2131430537!
+            // Hook clig.a(Object) — the async coroutine state collector inside clid.onViewCreated that
+            // otherwise overwrites 2131430500 back to "Add to notebook" (or GONE on Task threads) and hides 2131430495!
             runCatching {
-                val ckpsClass = Class.forName("ckps", false, cl)
+                val ckpsClass = Class.forName("clig", false, cl)
                 val ckpwFieldInCkps = ckpsClass.declaredFields.firstOrNull { it.type == ckpwClass }?.apply {
                     isAccessible = true
                 }
@@ -1423,12 +1420,12 @@ object NativeRobinHooks {
 
     private fun installAutoHighHooks(module: XposedModule, cl: ClassLoader) {
         runCatching {
-            val bdnpClass = Class.forName("bdnp", false, cl)
-            val bdnmClass = Class.forName("bdnm", false, cl)
+            val bdnpClass = Class.forName("bdnr", false, cl)
+            val bdnmClass = Class.forName("bdnp", false, cl)
             val bdsuClass = Class.forName("bdsu", false, cl)
             val bdstClass = Class.forName("bdst", false, cl)
-            val aoekClass = Class.forName("aoek", false, cl)
-            val bcypClass = Class.forName("bcyp", false, cl)
+            val aoekClass = Class.forName("aojc", false, cl)
+            val bcypClass = Class.forName("bcys", false, cl)
             val modeVmClass = Class.forName(
                 "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.chat.ModeSelectorViewModel",
                 false,
@@ -1437,7 +1434,7 @@ object NativeRobinHooks {
 
             val bdnpFieldG = bdnpClass.getDeclaredField("g").apply { isAccessible = true }
             val bdnpFieldL = bdnpClass.getDeclaredField("l").apply { isAccessible = true }
-            val modeVmFieldP = modeVmClass.getDeclaredField("p").apply { isAccessible = true }
+            val modeVmFieldP = modeVmClass.getDeclaredField("o").apply { isAccessible = true }
 
             val bdnmFieldB = bdnmClass.getDeclaredField("b").apply { isAccessible = true }
             val bdnmFieldG = bdnmClass.getDeclaredField("g").apply { isAccessible = true }
@@ -1551,9 +1548,9 @@ object NativeRobinHooks {
 
     private fun installQuotaHooks(module: XposedModule, cl: ClassLoader) {
         runCatching {
-            val clfqClass = Class.forName("clfq", false, cl)
-            val clggClass = Class.forName("clgg", false, cl)
-            val clgcClass = Class.forName("clgc", false, cl)
+            val clfqClass = Class.forName("clyi", false, cl)
+            val clggClass = Class.forName("clyy", false, cl)
+            val clgcClass = Class.forName("clyu", false, cl)
 
             val clfqCtor = clfqClass.declaredConstructors.first { it.parameterCount == 3 }.apply { isAccessible = true }
             val clfqFieldA = clfqClass.getDeclaredField("a").apply { isAccessible = true }
@@ -1627,9 +1624,9 @@ object NativeRobinHooks {
                     res
                 }
 
-            // Capture Hilt's ViewModelCImpl (`xty.aT()`) Provider<UsageLimitsViewModel> automatically on Robin startup
+            // Capture Hilt's ViewModelCImpl (`xtx.aS()`) Provider<UsageLimitsViewModel> automatically on Robin startup
             runCatching {
-                val xtyClass = Class.forName("xty", false, cl)
+                val xtyClass = Class.forName("xtx", false, cl)
                 val mapMethods = xtyClass.declaredMethods.filter { m ->
                     m.parameterCount == 0 && Map::class.java.isAssignableFrom(m.returnType)
                 }

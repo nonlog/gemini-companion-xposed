@@ -193,6 +193,25 @@ class QuotaCardOverlay(
         }
     }
 
+    private fun isDrawerOverlappedByMainPane(drawerContainer: ViewGroup, drawerW: Int): Boolean {
+        var cur: View = drawerContainer
+        for (depth in 0 until 4) {
+            val p = cur.parent as? ViewGroup ?: break
+            if (p.javaClass.simpleName.contains("Drawer", ignoreCase = true)) {
+                for (i in 0 until p.childCount) {
+                    val sibling = p.getChildAt(i)
+                    if (sibling === cur || sibling.visibility != View.VISIBLE) continue
+                    if (sibling.width >= drawerW / 2 && sibling.x < drawerW * 0.96f) {
+                        return true
+                    }
+                }
+                break
+            }
+            cur = p
+        }
+        return false
+    }
+
     private fun applyFooterGeometryFromSettingsBounds(
         badge: LinearLayout,
         drawerContainer: ViewGroup,
@@ -201,7 +220,9 @@ class QuotaCardOverlay(
         val drawerH = drawerContainer.height
         val drawerW = drawerContainer.width
         if (drawerH <= 0 || drawerW <= 0) return false
-        if (settingsBounds.width() <= dp(12f) || settingsBounds.height() <= dp(12f)) return false
+        // Hide immediately if Settings gear is clipped or if the main chat pane is sliding over the drawer
+        if (settingsBounds.width() < dp(20f) || settingsBounds.height() < dp(20f)) return false
+        if (isDrawerOverlappedByMainPane(drawerContainer, drawerW)) return false
 
         val containerLoc = IntArray(2)
         drawerContainer.getLocationOnScreen(containerLoc)
@@ -212,35 +233,21 @@ class QuotaCardOverlay(
         if (settingsBounds.top < footerZoneTop) return false
 
         val relSettingsRight = settingsBounds.right - drawerLeft
-        if (relSettingsRight <= dp(180f)) return false
+        val isMoving = prevSettingsRightSample > 0 && kotlin.math.abs(relSettingsRight - prevSettingsRightSample) > 2
+        prevSettingsRightSample = relSettingsRight
+
+        // Hide immediately while the sidebar is partially open/closed or mid-drag so the quota bar
+        // NEVER floats over the chat pane or drifts vertically/horizontally during swipe gestures.
+        val isFullyOpenAtRest = relSettingsRight >= (drawerW * 0.85f).toInt() && !isMoving
+        if (!isFullyOpenAtRest) return false
 
         ensureBadgeMeasured(badge, drawerW)
         val badgeH = cachedBadgeHeight
 
-        // Lock resting right edge of Settings once the Compose drawer sheet finishes sliding open
-        val isNearFullOpen = relSettingsRight >= (drawerW * 0.72f).toInt()
-        if (isNearFullOpen && prevSettingsRightSample > 0 && kotlin.math.abs(relSettingsRight - prevSettingsRightSample) <= 2) {
-            if (relSettingsRight > lockedRestSettingsRight || kotlin.math.abs(relSettingsRight - lockedRestSettingsRight) > dp(24f)) {
-                lockedRestSettingsRight = relSettingsRight
-            }
-            if (lockedOffsetFromSettingsRight > 0) {
-                lockedRestLeft = lockedRestSettingsRight - lockedOffsetFromSettingsRight
-            }
-        }
-        prevSettingsRightSample = relSettingsRight
-
         if (lockedOffsetFromSettingsRight <= 0) return false
-
-        val baseLeft = if (lockedRestLeft > 0) {
-            lockedRestLeft
-        } else {
-            relSettingsRight - lockedOffsetFromSettingsRight
-        }
-        val slideDx = if (lockedRestSettingsRight > 0) {
-            (relSettingsRight - lockedRestSettingsRight).toFloat().coerceAtMost(0f)
-        } else {
-            0f
-        }
+        lockedRestSettingsRight = relSettingsRight
+        lockedRestLeft = (relSettingsRight - lockedOffsetFromSettingsRight)
+            .coerceIn(dp(108f), (settingsBounds.left - drawerLeft - cachedBadgeWidth - dp(6f)).coerceAtLeast(dp(108f)))
 
         val minFooterTop = (settingsBounds.top - drawerTop - dp(1f)).coerceAtLeast(0)
         val maxFooterTop = (drawerH - badgeH).coerceAtLeast(minFooterTop)
@@ -253,17 +260,17 @@ class QuotaCardOverlay(
                 Gravity.TOP or Gravity.START,
             )
         if (lp.gravity != (Gravity.TOP or Gravity.START) ||
-            kotlin.math.abs(lp.marginStart - baseLeft) >= 1 ||
+            kotlin.math.abs(lp.marginStart - lockedRestLeft) >= 1 ||
             kotlin.math.abs(lp.topMargin - targetTop) >= 1
         ) {
             lp.gravity = Gravity.TOP or Gravity.START
-            lp.marginStart = baseLeft
+            lp.marginStart = lockedRestLeft
             lp.topMargin = targetTop
             lp.bottomMargin = 0
             badge.layoutParams = lp
         }
-        if (kotlin.math.abs(badge.translationX - slideDx) >= 0.5f) {
-            badge.translationX = slideDx
+        if (badge.translationX != 0f) {
+            badge.translationX = 0f
         }
         return true
     }
