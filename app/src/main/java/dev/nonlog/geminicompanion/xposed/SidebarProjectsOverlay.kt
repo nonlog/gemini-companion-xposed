@@ -31,12 +31,13 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Pure native Compose Sidebar Projects controller & authentic Google Gemini Bottom Sheet flows:
- * - Zero fake View overlays on the sidebar (100% rendered inside Gemini's own Jetpack Compose
- *   SideNav `LazyColumn` via [NativeRobinHooks] using `ckup`, `ckuo`, `ckuv`, `ckuw`, and `clbu`
- *   with 36 authentic Google Lumi 24dp outlined drawables).
- * - Action sheets replicate Google's own `ThreadsActionsBottomSheetStyle` (flat borderless
- *   56dp rows with 24dp leading Lumi vector icons, zero boxed colored cards).
+ * Pure native Compose Sidebar Projects controller & pixel-exact Google Gemini Bottom Sheet flows:
+ * - Sidebar items are rendered natively inside Gemini's Jetpack Compose SideNav `LazyColumn`
+ *   via [NativeRobinHooks] (`ckup`, `ckuo`, `ckuv`, `ckuw`, `clbu`) with 42 authentic Lumi
+ *   `wght300rond100` 24dp vector drawables.
+ * - Action sheets match Gemini's native `bmgw.e` long-press menu 1:1: headerless drag handle,
+ *   `#1C1C1C` surface, `48dp` top corners, `56dp` flat borderless rows, `24dp` Lumi icons,
+ *   `17.5sp` `#F2F2F2` text, and neutral `#F2F2F2` Delete row.
  */
 class SidebarProjectsOverlay(
     private val activity: Activity,
@@ -134,16 +135,16 @@ class SidebarProjectsOverlay(
 
         GeminiSheetHelper.showBottomSheet(
             activity,
-            title = "Move to project",
-            subtitle = cleanTitle,
+            title = null,
+            subtitle = null,
             edgeToEdgeList = true,
         ) { sheet, body, p ->
             if (state.projects.isEmpty()) {
                 body.addView(TextView(activity).apply {
-                    text = "No projects yet. Create one below to add this chat."
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    text = "No projects yet. Tap below to create one."
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                     setTextColor(p.textSecondary)
-                    setPadding(dp(20f), dp(8f), dp(20f), dp(14f))
+                    setPadding(dp(24f), dp(4f), dp(24f), dp(14f))
                 })
             } else {
                 for (proj in state.projects) {
@@ -176,8 +177,7 @@ class SidebarProjectsOverlay(
                         activity,
                         "Remove from ${currentAssigned.name}",
                         p,
-                        icon = lumiIcon("assistant_lumi_icons_undo_24", "assistant_lumi_icons_close_24"),
-                        danger = true,
+                        icon = lumiIcon("assistant_lumi_icons_undo_24", "gs2_undo_wght300rond100_vd_theme_24"),
                     ) {
                         val next = CompanionBridge.loadProjects(activity)
                             .removeChat(normId.ifEmpty { null }, cleanTitle)
@@ -193,7 +193,7 @@ class SidebarProjectsOverlay(
                     activity,
                     "New project & move here",
                     p,
-                    icon = lumiIcon("assistant_lumi_icons_add_24"),
+                    icon = lumiIcon("assistant_lumi_icons_add_24", "gs2_add_wght300rond100_vd_theme_24"),
                 ) {
                     sheet.dismiss()
                     showCreateOrRenameSheet(
@@ -221,16 +221,16 @@ class SidebarProjectsOverlay(
         val settings = CompanionBridge.loadSettings(activity)
         GeminiSheetHelper.showBottomSheet(
             activity,
-            title = "Projects options",
+            title = null,
+            subtitle = null,
             edgeToEdgeList = true,
         ) { sheet, body, p ->
             body.addView(GeminiSheetHelper.makeSheetListRow(
                 activity,
-                "WebDAV Sync",
+                "WebDAV sync",
                 p,
                 icon = lumiIcon("gs_cloud_rond100_vd_theme_24", "assistant_lumi_icons_public_24"),
                 trailing = if (settings.hasValidWebDav) "Configured" else "Set up",
-                highlighted = settings.hasValidWebDav,
             ) {
                 sheet.dismiss()
                 showWebDavSheet()
@@ -240,7 +240,7 @@ class SidebarProjectsOverlay(
                     activity,
                     "Sync WebDAV now",
                     p,
-                    icon = lumiIcon("assistant_lumi_icons_autorenew_24"),
+                    icon = lumiIcon("assistant_lumi_icons_autorenew_24", "gs2_autorenew_wght300rond100_vd_theme_24"),
                 ) {
                     sheet.dismiss()
                     triggerWebDavSync(settings, showToast = true)
@@ -248,9 +248,9 @@ class SidebarProjectsOverlay(
             }
             body.addView(GeminiSheetHelper.makeSheetListRow(
                 activity,
-                "Replace Notebooks section",
+                "Replace Notebooks",
                 p,
-                icon = lumiIcon("assistant_lumi_icons_side_nav_24", "assistant_lumi_icons_tune_24"),
+                icon = lumiIcon("assistant_lumi_icons_side_nav_24", "gs2_side_nav_wght300rond100_vd_theme_24"),
                 trailing = if (settings.replaceNotebooks) "ON" else "OFF",
             ) {
                 val next = settings.copy(replaceNotebooks = !settings.replaceNotebooks)
@@ -262,7 +262,7 @@ class SidebarProjectsOverlay(
                 activity,
                 "Copy Projects JSON",
                 p,
-                icon = lumiIcon("assistant_lumi_icons_copy_24"),
+                icon = lumiIcon("assistant_lumi_icons_copy_24", "gs2_copy_wght300rond100_vd_theme_24"),
             ) {
                 val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("Gemini Projects", CompanionBridge.loadProjects(activity).toJsonString(2)))
@@ -271,9 +271,9 @@ class SidebarProjectsOverlay(
             })
             body.addView(GeminiSheetHelper.makeSheetListRow(
                 activity,
-                "Import Projects JSON from clipboard",
+                "Import Projects JSON",
                 p,
-                icon = lumiIcon("assistant_lumi_icons_upload_file_24"),
+                icon = lumiIcon("assistant_lumi_icons_upload_file_24", "gs_upload_file_wght300rond100_vd_theme_24"),
             ) {
                 val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val raw = cm.primaryClip?.getItemAt(0)?.coerceToText(activity)?.toString().orEmpty()
@@ -410,21 +410,22 @@ class SidebarProjectsOverlay(
     }
 
     /**
-     * Exact native Gemini Android action sheet (matches long-pressing a conversation in `All`):
-     * flat 56dp borderless rows with 24dp leading Google Lumi vector icons — zero boxed blue cards.
+     * Pixel-exact replica of native Gemini Android's long-press conversation sheet (`image_967b80.png`):
+     * headerless drag handle (`title = null, subtitle = null`), `#1C1C1C` surface, `56dp` rows,
+     * `24dp` Lumi icons, `17.5sp` `#F2F2F2` labels, and neutral `#F2F2F2` Delete row.
      */
     private fun showFolderOptionsSheet(proj: ProjectFolder) {
         GeminiSheetHelper.showBottomSheet(
             activity,
-            title = proj.name,
-            subtitle = "${proj.items.size} conversations",
+            title = null,
+            subtitle = null,
             edgeToEdgeList = true,
         ) { sheet, body, p ->
             body.addView(GeminiSheetHelper.makeSheetListRow(
                 activity,
                 "New chat in project",
                 p,
-                icon = lumiIcon("assistant_lumi_icons_gemini_chat_24", "assistant_lumi_icons_edit_square_24"),
+                icon = lumiIcon("assistant_lumi_icons_gemini_chat_24", "gs2_gemini_chat_wght300rond100_vd_theme_24", "assistant_lumi_icons_edit_square_24"),
             ) {
                 sheet.dismiss()
                 startNewChatInProject(proj)
@@ -433,16 +434,16 @@ class SidebarProjectsOverlay(
                 activity,
                 "Manage chats",
                 p,
-                icon = lumiIcon("assistant_lumi_icons_checklist_24", "assistant_lumi_icons_folder_open_24"),
+                icon = lumiIcon("assistant_lumi_icons_checklist_24", "gs2_checklist_wght300rond100_vd_theme_24"),
             ) {
                 sheet.dismiss()
                 showAddChatsSheet(proj)
             })
             body.addView(GeminiSheetHelper.makeSheetListRow(
                 activity,
-                "Edit name & icon",
+                "Rename & change icon",
                 p,
-                icon = lumiIcon("assistant_lumi_icons_edit_24"),
+                icon = lumiIcon("assistant_lumi_icons_edit_24", "gs2_edit_wght300rond100_vd_theme_24"),
             ) {
                 sheet.dismiss()
                 showCreateOrRenameSheet(proj)
@@ -451,17 +452,16 @@ class SidebarProjectsOverlay(
                 activity,
                 "Projects & WebDAV sync",
                 p,
-                icon = lumiIcon("assistant_lumi_icons_tune_24"),
+                icon = lumiIcon("assistant_lumi_icons_tune_24", "gs2_tune_wght300rond100_vd_theme_24"),
             ) {
                 sheet.dismiss()
                 showProjectsMenuSheet()
             })
             body.addView(GeminiSheetHelper.makeSheetListRow(
                 activity,
-                "Delete project",
+                "Delete",
                 p,
-                icon = lumiIcon("assistant_lumi_icons_delete_24"),
-                danger = true,
+                icon = lumiIcon("assistant_lumi_icons_delete_24", "gs2_delete_wght300rond100_vd_theme_24"),
             ) {
                 val next = CompanionBridge.loadProjects(activity).deleteProject(proj.id)
                 CompanionBridge.saveProjects(activity, next)
@@ -518,7 +518,7 @@ class SidebarProjectsOverlay(
                     activity,
                     title,
                     p,
-                    icon = lumiIcon("assistant_lumi_icons_chat_bubble_24"),
+                    icon = lumiIcon("assistant_lumi_icons_chat_bubble_24", "gs2_chat_bubble_wght300rond100_vd_theme_24"),
                     trailing = if (isChecked) "✓" else "",
                     highlighted = isChecked,
                 ) {}
@@ -537,7 +537,7 @@ class SidebarProjectsOverlay(
                 body.addView(row)
             }
             val btnWrap = FrameLayout(activity).apply {
-                setPadding(dp(20f), dp(10f), dp(20f), dp(4f))
+                setPadding(dp(24f), dp(10f), dp(24f), dp(6f))
             }
             val saveBtn = GeminiSheetHelper.makePillButton(activity, "Save", p, primary = true) {
                 var state = CompanionBridge.loadProjects(activity)
@@ -570,8 +570,8 @@ class SidebarProjectsOverlay(
     }
 
     /**
-     * Visual 6-column Google Lumi vector icon grid (36 authentic icons rendered directly from
-     * Google App's own vector drawables, synced 1:1 with Desktop via `icon` key).
+     * Visual 7x6 Google Lumi vector icon grid (42 authentic `wght300rond100` icons rendered
+     * directly from Google App's own vector drawables, synced 1:1 with Desktop v1.8.0).
      */
     fun showCreateOrRenameSheet(
         existing: ProjectFolder?,
@@ -624,7 +624,7 @@ class SidebarProjectsOverlay(
                     h.iv.drawable?.setTint(if (active) p.onPrimaryContainer else p.textPrimary)
                     h.cell.background = GradientDrawable().apply {
                         setColor(if (active) p.primaryContainer else Color.TRANSPARENT)
-                        cornerRadius = dp(14f).toFloat()
+                        cornerRadius = dp(12f).toFloat()
                         if (active) {
                             setStroke(dp(1.5f), p.primary)
                         } else {
@@ -634,7 +634,7 @@ class SidebarProjectsOverlay(
                 }
             }
 
-            val cols = 6
+            val cols = 7
             val specs = ProjectIconCatalog.ALL
             var idx = 0
             while (idx < specs.size) {
@@ -643,7 +643,7 @@ class SidebarProjectsOverlay(
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { bottomMargin = dp(8f) }
+                    ).apply { bottomMargin = dp(6f) }
                 }
                 for (c in 0 until cols) {
                     if (idx < specs.size) {
@@ -653,15 +653,15 @@ class SidebarProjectsOverlay(
                         val iv = ImageView(activity).apply {
                             if (drawable != null) setImageDrawable(drawable)
                             scaleType = ImageView.ScaleType.FIT_CENTER
-                            layoutParams = FrameLayout.LayoutParams(dp(22f), dp(22f), Gravity.CENTER)
+                            layoutParams = FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.CENTER)
                         }
                         val cell = FrameLayout(activity).apply {
-                            minimumHeight = dp(44f)
+                            minimumHeight = dp(40f)
                             contentDescription = spec.label
                             isClickable = true
                             isFocusable = true
-                            layoutParams = LinearLayout.LayoutParams(0, dp(44f), 1f).apply {
-                                if (c < cols - 1) marginEnd = dp(8f)
+                            layoutParams = LinearLayout.LayoutParams(0, dp(40f), 1f).apply {
+                                if (c < cols - 1) marginEnd = dp(6f)
                             }
                             addView(iv)
                             setOnClickListener {
@@ -673,8 +673,8 @@ class SidebarProjectsOverlay(
                         row.addView(cell)
                     } else {
                         row.addView(FrameLayout(activity).apply {
-                            layoutParams = LinearLayout.LayoutParams(0, dp(44f), 1f).apply {
-                                if (c < cols - 1) marginEnd = dp(8f)
+                            layoutParams = LinearLayout.LayoutParams(0, dp(40f), 1f).apply {
+                                if (c < cols - 1) marginEnd = dp(6f)
                             }
                         })
                     }

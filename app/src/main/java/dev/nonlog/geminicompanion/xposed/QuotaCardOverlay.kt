@@ -1,10 +1,12 @@
 package dev.nonlog.geminicompanion.xposed
 
 import android.app.Activity
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Handler
 import android.os.Looper
 import android.util.TypedValue
@@ -26,8 +28,12 @@ class QuotaCardOverlay(
     private val onSettingsChanged: (CompanionSettings) -> Unit,
 ) {
     private var badgeContainer: LinearLayout? = null
+    private var row5hLbl: TextView? = null
+    private var row5hTrack: FrameLayout? = null
     private var row5hBar: View? = null
     private var row5hVal: TextView? = null
+    private var rowWkLbl: TextView? = null
+    private var rowWkTrack: FrameLayout? = null
     private var rowWkBar: View? = null
     private var rowWkVal: TextView? = null
     private var latestQuota: QuotaSnapshot? = null
@@ -62,7 +68,6 @@ class QuotaCardOverlay(
         if (isPollutedTier0(parsed)) return
 
         val prev = latestQuota
-        // Prefer exact ViewModel timestamp if already captured for the same percentage
         if (prev != null &&
             prev.source == "native_viewmodel" &&
             prev.fiveHour?.usedPct == parsed.fiveHour?.usedPct &&
@@ -80,10 +85,6 @@ class QuotaCardOverlay(
         if (changed) {
             latestQuota = parsed
             CompanionBridge.saveQuota(activity, parsed)
-            android.util.Log.i(
-                "GeminiCompanion",
-                "Captured native UI quota: tier=${parsed.tier} 5h=${parsed.fiveHour?.usedPct}% 7d=${parsed.weekly?.usedPct}%",
-            )
             renderBadge(CompanionBridge.loadSettings(activity))
         }
     }
@@ -124,9 +125,8 @@ class QuotaCardOverlay(
     }
 
     /**
-     * Anchors the borderless 5h/7d bar strictly to the static footer (`ckur`: profile name/tier + Settings gear).
-     * Never matches scrolling LazyColumn conversation titles, and locks `(marginStart, topMargin)` once per
-     * drawer geometry so scrolling the sidebar causes literally 0px movement.
+     * Anchors the transparent, borderless 5h/7d bar strictly inside Gemini's static footer (`ckur`:
+     * profile name/tier + Settings gear), below the `LazyColumn` viewport.
      */
     private fun positionBadgeInStaticFooter(
         badge: LinearLayout,
@@ -152,12 +152,9 @@ class QuotaCardOverlay(
         drawerContainer.getLocationOnScreen(containerLoc)
         val drawerLeft = containerLoc[0]
         val drawerTop = containerLoc[1]
-        // Only inspect while drawer isn't mid-slide offscreen
-        val slidesettled = kotlin.math.abs(drawerLeft) <= dp(8f)
+        val drawerAtRest = kotlin.math.abs(drawerLeft) <= dp(8f)
 
-        // Google SideNav LazyColumn overlaps the top of drawerH - 136dp!
-        // Match ONLY the static bottom profile footer Row (`Settings` + `Adam`/`ULTRA`), which sits in the bottom 88dp.
-        val footerZoneTop = drawerTop + drawerH - dp(92f)
+        val footerZoneTop = drawerTop + drawerH - dp(86f)
         val settingsNode = drawerNodes.lastOrNull {
             it.bounds.top >= footerZoneTop && (
                 it.contentDesc.equals("Settings", ignoreCase = true) ||
@@ -176,10 +173,9 @@ class QuotaCardOverlay(
         }
 
         val settingsLeft = settingsNode?.bounds?.left ?: (drawerLeft + drawerW - dp(68f))
-        val bandTop = settingsNode?.bounds?.top?.minus(dp(12f)) ?: footerZoneTop
-        val bandBottom = settingsNode?.bounds?.bottom?.plus(dp(14f)) ?: (drawerTop + drawerH)
+        val bandTop = settingsNode?.bounds?.top?.minus(dp(10f)) ?: footerZoneTop
+        val bandBottom = settingsNode?.bounds?.bottom?.plus(dp(12f)) ?: (drawerTop + drawerH)
 
-        // Match ONLY static footer profile labels ("Adam", "ULTRA") in the same vertical footer row
         val profileNodes = drawerNodes.filter { n ->
             val txt = n.text.trim()
             txt.isNotEmpty() &&
@@ -190,7 +186,7 @@ class QuotaCardOverlay(
         }
 
         val profileRight = profileNodes.maxOfOrNull { it.bounds.right }
-            ?: (drawerLeft + dp(142f))
+            ?: (drawerLeft + dp(140f))
 
         val profileCenterY = if (profileNodes.isNotEmpty()) {
             (profileNodes.minOf { it.bounds.top } + profileNodes.maxOf { it.bounds.bottom }) / 2
@@ -202,33 +198,27 @@ class QuotaCardOverlay(
             settingsNode != null && profileCenterY != null -> (settingsNode.bounds.centerY() + profileCenterY) / 2
             settingsNode != null -> settingsNode.bounds.centerY()
             profileCenterY != null -> profileCenterY
-            else -> drawerTop + drawerH - dp(46f)
+            else -> drawerTop + drawerH - dp(44f)
         }
 
         badge.measure(
             View.MeasureSpec.makeMeasureSpec(drawerW, View.MeasureSpec.AT_MOST),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
-        val badgeW = badge.measuredWidth.coerceAtLeast(dp(106f))
-        val badgeH = badge.measuredHeight.coerceAtLeast(dp(30f))
+        val badgeW = badge.measuredWidth.coerceAtLeast(dp(102f))
+        val badgeH = badge.measuredHeight.coerceAtLeast(dp(26f))
 
         val gapLeft = (profileRight - drawerLeft) + dp(10f)
         val gapRight = (settingsLeft - drawerLeft) - dp(10f)
         val availableGap = (gapRight - gapLeft).coerceAtLeast(badgeW)
         val targetLeft = (gapLeft + (availableGap - badgeW) / 2)
             .coerceIn(dp(132f), (drawerW - badgeW - dp(60f)).coerceAtLeast(dp(132f)))
-        val minTop = (drawerH - dp(84f)).coerceAtLeast(0)
+        val minTop = (drawerH - dp(76f)).coerceAtLeast(0)
         val maxTop = (drawerH - badgeH - dp(12f)).coerceAtLeast(minTop)
         val targetTop = (centerYScreen - drawerTop - badgeH / 2)
             .coerceIn(minTop, maxTop)
 
-        if (slideSettled(slidesettled, settingsNode != null)) {
-            if (lockedGeomKey != geomKey || lockedTopMargin != targetTop) {
-                android.util.Log.i(
-                    "GeminiCompanion",
-                    "Locked quota bar: left=$targetLeft top=$targetTop badgeH=$badgeH gearCy=${settingsNode?.bounds?.centerY()} profCy=$profileCenterY drawerTop=$drawerTop drawerH=$drawerH",
-                )
-            }
+        if (drawerAtRest && settingsNode != null) {
             lockedGeomKey = geomKey
             lockedMarginStart = targetLeft
             lockedTopMargin = targetTop
@@ -255,10 +245,6 @@ class QuotaCardOverlay(
         }
     }
 
-    private fun slideSettled(drawerAtRest: Boolean, hasSettingsNode: Boolean): Boolean {
-        return drawerAtRest && hasSettingsNode
-    }
-
     private fun ensureBadgeView(drawerContainer: ViewGroup): LinearLayout {
         badgeContainer?.let { existing ->
             if (existing.parent !== drawerContainer) {
@@ -269,26 +255,27 @@ class QuotaCardOverlay(
         }
 
         val dark = isDarkTheme(drawerContainer)
-        val surfaceTint = if (dark) Color.parseColor("#131314") else Color.parseColor("#F8FAFD")
         val textColor = if (dark) Color.parseColor("#C4C7C5") else Color.parseColor("#444746")
         val trackColor = if (dark) Color.parseColor("#333537") else Color.parseColor("#DDE3EA")
+        val rippleColor = Color.parseColor(if (dark) "#1FF2F2F2" else "#141F1F1F")
 
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6f), dp(3f), dp(6f), dp(3f))
-            // Solid footer-matching surface prevents scrolled LazyColumn text from bleeding through behind 5h/7d!
-            background = GradientDrawable().apply {
-                setColor(surfaceTint)
+            setPadding(dp(4f), dp(2f), dp(4f), dp(2f))
+            // Completely borderless / backgroundless at rest (subtle rounded ripple only when tapped)
+            val mask = GradientDrawable().apply {
+                setColor(Color.WHITE)
                 cornerRadius = dp(8f).toFloat()
             }
+            background = RippleDrawable(ColorStateList.valueOf(rippleColor), null, mask)
             elevation = 0f
             isClickable = true
             isFocusable = true
             setOnClickListener { showQuotaBottomSheet() }
         }
 
-        fun buildRow(prefix: String, accentHex: String, topMarginDp: Float = 0f): Triple<LinearLayout, View, TextView> {
+        fun buildRow(prefix: String, accentHex: String, topMarginDp: Float = 0f): Array<View> {
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -336,14 +323,14 @@ class QuotaCardOverlay(
             row.addView(lbl)
             row.addView(track)
             row.addView(pctTv)
-            return Triple(row, fill, pctTv)
+            return arrayOf(row, lbl, track, fill, pctTv)
         }
 
-        val (r5h, fill5h, val5h) = buildRow("5h", if (dark) "#A8C7FA" else "#0B57D0", topMarginDp = 0f)
-        val (rWk, fillWk, valWk) = buildRow("7d", if (dark) "#7CACF8" else "#1A73E8", topMarginDp = 4f)
+        val r5 = buildRow("5h", if (dark) "#A8C7FA" else "#0B57D0", topMarginDp = 0f)
+        val rW = buildRow("7d", if (dark) "#7CACF8" else "#1A73E8", topMarginDp = 4f)
 
-        card.addView(r5h)
-        card.addView(rWk)
+        card.addView(r5[0])
+        card.addView(rW[0])
 
         card.layoutParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -353,10 +340,14 @@ class QuotaCardOverlay(
         drawerContainer.addView(card)
 
         badgeContainer = card
-        row5hBar = fill5h
-        row5hVal = val5h
-        rowWkBar = fillWk
-        rowWkVal = valWk
+        row5hLbl = r5[1] as TextView
+        row5hTrack = r5[2] as FrameLayout
+        row5hBar = r5[3]
+        row5hVal = r5[4] as TextView
+        rowWkLbl = rW[1] as TextView
+        rowWkTrack = rW[2] as FrameLayout
+        rowWkBar = rW[3]
+        rowWkVal = rW[4] as TextView
         return card
     }
 
@@ -371,11 +362,14 @@ class QuotaCardOverlay(
     private fun renderBadge(settings: CompanionSettings) {
         val snap = latestQuota
         val dark = isDarkTheme(badgeContainer?.parent as? ViewGroup)
-        val surfaceTint = if (dark) Color.parseColor("#131314") else Color.parseColor("#F8FAFD")
         val textColor = if (dark) Color.parseColor("#C4C7C5") else Color.parseColor("#444746")
-        (badgeContainer?.background as? GradientDrawable)?.setColor(surfaceTint)
+        val trackColor = if (dark) Color.parseColor("#333537") else Color.parseColor("#DDE3EA")
+        row5hLbl?.setTextColor(textColor)
+        rowWkLbl?.setTextColor(textColor)
         row5hVal?.setTextColor(textColor)
         rowWkVal?.setTextColor(textColor)
+        (row5hTrack?.background as? GradientDrawable)?.setColor(trackColor)
+        (rowWkTrack?.background as? GradientDrawable)?.setColor(trackColor)
         val trackWidthPx = dp(48f)
 
         fun updateRow(win: QuotaWindow?, fill: View?, tv: TextView?, defaultHex: String) {
@@ -404,13 +398,14 @@ class QuotaCardOverlay(
     }
 
     private fun showQuotaBottomSheet() {
+        NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = false)
         val settings = CompanionBridge.loadSettings(activity)
         val snap = latestQuota ?: CompanionBridge.loadQuota(activity)?.takeUnless { isPollutedTier0(it) }
         latestQuota = snap
 
         val tierLabel = snap?.tier?.takeIf { it.isNotBlank() && !it.equals("TIER0", ignoreCase = true) }
             ?: NativeRobinHooks.footerTierLabel.takeIf { it.isNotBlank() }
-        val subtitle = tierLabel?.let { "Plan · $it" } ?: "Open Settings → Usage limits to sync live values"
+        val subtitle = tierLabel?.let { "Plan · $it" } ?: "Syncing live quota in background…"
 
         GeminiSheetHelper.showBottomSheet(activity, "Usage limits", subtitle) { sheet, body, p ->
             fun addMetricCard(title: String, win: QuotaWindow?, isWeekly: Boolean, accentHex: String) {
@@ -490,7 +485,7 @@ class QuotaCardOverlay(
                 card.addView(track)
 
                 card.addView(TextView(activity).apply {
-                    text = win?.formatReset(isWeekly = isWeekly) ?: "Tap below to open Usage limits once and sync"
+                    text = win?.formatReset(isWeekly = isWeekly) ?: "Tap Refresh below to fetch live values"
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                     setTextColor(p.textSecondary)
                 })
@@ -553,13 +548,7 @@ class QuotaCardOverlay(
                 primary = true,
             ) {
                 sheet.dismiss()
-                val triggered = NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = true)
-                if (!triggered) {
-                    val settingsNode = lastDrawerNodes.firstOrNull {
-                        it.contentDesc.equals("Settings", ignoreCase = true) || it.text.equals("Settings", ignoreCase = true)
-                    }
-                    settingsNode?.performClick()
-                }
+                NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = true)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,

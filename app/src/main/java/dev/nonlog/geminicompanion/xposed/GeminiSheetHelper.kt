@@ -32,12 +32,12 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 
 /**
- * Authentic Google Gemini Android (`ThreadsActionsBottomSheetStyle`) Modal Bottom Sheet:
- * - Matches `assistant_robin_threads_actions_bottom_sheet_layout` 1:1: flat borderless
- *   56dp full-width action rows with 24dp leading Google Lumi vector icons, 16dp icon gap,
- *   20dp horizontal padding, BodyLarge (16sp) `google-sans`, and subtle M3 ripple (zero boxed card rows).
- * - Mounted directly inside MainActivity's edge-to-edge decorView with seamless WindowInsets
- *   padding behind the gesture navigation bar and 1:1 finger-tracking swipe-down dismiss.
+ * Pixel-exact replica of Google Gemini Android's native Lumi ModalBottomSheet (`ckzz` / `bmgw`):
+ * - Surface `#1C1C1C` (dark) / `#F8FAFD` (light), `52dp` top corner radius.
+ * - `52dp × 5dp` opaque `#999999` drag handle (`12dp` top margin, `24dp` bottom margin when headerless).
+ * - Action sheets omit title/subtitle headers (identical to long-pressing any conversation in `All`).
+ * - Flat borderless `56dp` rows with `24dp` horizontal padding, `24dp` leading Lumi icon (`16dp` gap),
+ *   `17.5sp` `google-sans` regular `#F2F2F2` label, and neutral `#F2F2F2` Delete row.
  */
 object GeminiSheetHelper {
     interface SheetHandle {
@@ -49,6 +49,7 @@ object GeminiSheetHelper {
         val surface: Int,
         val surfaceContainer: Int,
         val surfaceHigh: Int,
+        val handleColor: Int,
         val textPrimary: Int,
         val textSecondary: Int,
         val primary: Int,
@@ -69,10 +70,11 @@ object GeminiSheetHelper {
         return if (dark) {
             Palette(
                 dark = true,
-                surface = Color.parseColor("#1E1F20"),
-                surfaceContainer = Color.parseColor("#282A2C"),
-                surfaceHigh = Color.parseColor("#333537"),
-                textPrimary = Color.parseColor("#E3E3E3"),
+                surface = Color.parseColor("#1C1C1C"),
+                surfaceContainer = Color.parseColor("#262729"),
+                surfaceHigh = Color.parseColor("#323336"),
+                handleColor = Color.parseColor("#999999"),
+                textPrimary = Color.parseColor("#F2F2F2"),
                 textSecondary = Color.parseColor("#C4C7C5"),
                 primary = Color.parseColor("#A8C7FA"),
                 onPrimary = Color.parseColor("#062E6F"),
@@ -82,7 +84,7 @@ object GeminiSheetHelper {
                 outlineSubtle = Color.parseColor("#444746"),
                 danger = Color.parseColor("#F28B82"),
                 dangerContainer = Color.parseColor("#3C201E"),
-                ripple = Color.parseColor("#1FE3E3E3"),
+                ripple = Color.parseColor("#1FF2F2F2"),
             )
         } else {
             Palette(
@@ -90,6 +92,7 @@ object GeminiSheetHelper {
                 surface = Color.parseColor("#F8FAFD"),
                 surfaceContainer = Color.parseColor("#EEF2F8"),
                 surfaceHigh = Color.parseColor("#E3E9F2"),
+                handleColor = Color.parseColor("#747775"),
                 textPrimary = Color.parseColor("#1F1F1F"),
                 textSecondary = Color.parseColor("#444746"),
                 primary = Color.parseColor("#0B57D0"),
@@ -132,7 +135,7 @@ object GeminiSheetHelper {
             ?: return object : SheetHandle { override fun dismiss() {} }
 
         val p = palette(activity)
-        val maxScrimAlpha = if (p.dark) 0.56f else 0.40f
+        val maxScrimAlpha = if (p.dark) 0.60f else 0.40f
         val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop.toFloat()
         val dismissThreshold = dp(activity, 64f).toFloat()
 
@@ -191,9 +194,10 @@ object GeminiSheetHelper {
         var dragStartY = 0f
         var velocityTracker: VelocityTracker? = null
 
-        val padH = if (edgeToEdgeList) 0 else dp(activity, 20f)
+        val hasHeader = !title.isNullOrBlank() || !subtitle.isNullOrBlank()
+        val padH = if (edgeToEdgeList) 0 else dp(activity, 24f)
         val basePadTop = dp(activity, 12f)
-        val basePadBottom = dp(activity, 14f)
+        val basePadBottom = dp(activity, if (edgeToEdgeList) 6f else 14f)
 
         sheetCard = object : LinearLayout(activity) {
             override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
@@ -262,7 +266,7 @@ object GeminiSheetHelper {
             elevation = dp(activity, 16f).toFloat()
             background = GradientDrawable().apply {
                 setColor(p.surface)
-                val r = dp(activity, 28f).toFloat()
+                val r = dp(activity, 48f).toFloat()
                 cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
             }
             setPadding(padH, basePadTop, padH, basePadBottom + dp(activity, 16f))
@@ -291,33 +295,32 @@ object GeminiSheetHelper {
             )
         }
 
-        // Material 3 standard 32x4dp drag handle
+        // Authentic Gemini Lumi 52x5dp opaque #999999 drag handle
         val handlePill = View(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(activity, 32f), dp(activity, 4f)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(activity, 52f), dp(activity, 5f)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(activity, 4f)
-                bottomMargin = dp(activity, if (title.isNullOrBlank()) 8f else 14f)
+                topMargin = dp(activity, 2f)
+                bottomMargin = dp(activity, if (!hasHeader) 24f else 16f)
             }
             background = GradientDrawable().apply {
-                setColor(p.outline)
-                alpha = 110
+                setColor(p.handleColor)
                 cornerRadius = dp(activity, 99f).toFloat()
             }
         }
         sheetCard.addView(handlePill)
 
-        val headerPadH = if (edgeToEdgeList) dp(activity, 20f) else 0
+        val headerPadH = if (edgeToEdgeList) dp(activity, 24f) else 0
         if (!title.isNullOrBlank()) {
             val titleTv = TextView(activity).apply {
                 text = title
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
                 typeface = Typeface.create("google-sans-medium", Typeface.NORMAL)
                 setTextColor(p.textPrimary)
                 setPadding(headerPadH, 0, headerPadH, 0)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = dp(activity, if (subtitle.isNullOrBlank()) 8f else 2f) }
+                ).apply { bottomMargin = dp(activity, if (subtitle.isNullOrBlank()) 12f else 4f) }
             }
             sheetCard.addView(titleTv)
         }
@@ -325,18 +328,18 @@ object GeminiSheetHelper {
         if (!subtitle.isNullOrBlank()) {
             val subTv = TextView(activity).apply {
                 text = subtitle
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 setTextColor(p.textSecondary)
                 setPadding(headerPadH, 0, headerPadH, 0)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = dp(activity, 8f) }
+                ).apply { bottomMargin = dp(activity, 12f) }
             }
             sheetCard.addView(subTv)
         }
 
-        val maxScrollHeight = (activity.resources.displayMetrics.heightPixels * 0.68f).toInt()
+        val maxScrollHeight = (activity.resources.displayMetrics.heightPixels * 0.72f).toInt()
         val scroll = object : ScrollView(activity) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val cappedSpec = MeasureSpec.makeMeasureSpec(maxScrollHeight, MeasureSpec.AT_MOST)
@@ -426,10 +429,10 @@ object GeminiSheetHelper {
         onClick: () -> Unit,
     ): TextView = TextView(activity).apply {
         text = label
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
         typeface = Typeface.create("google-sans-medium", Typeface.NORMAL)
         gravity = Gravity.CENTER
-        minHeight = dp(activity, 44f)
+        minHeight = dp(activity, 46f)
         setPadding(dp(activity, 18f), dp(activity, 11f), dp(activity, 18f), dp(activity, 11f))
         val bgColor: Int
         when {
@@ -474,20 +477,20 @@ object GeminiSheetHelper {
         setText(initialValue)
         inputType = inputTypeFlags
         setSingleLine(true)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
         setTextColor(p.textPrimary)
         setHintTextColor(p.textSecondary)
         setPadding(dp(activity, 16f), dp(activity, 14f), dp(activity, 16f), dp(activity, 14f))
         val normalBg = GradientDrawable().apply {
             setColor(Color.TRANSPARENT)
-            cornerRadius = dp(activity, 12f).toFloat()
+            cornerRadius = dp(activity, 14f).toFloat()
             setStroke(dp(activity, 1f), p.outline)
         }
         background = normalBg
         setOnFocusChangeListener { _, hasFocus ->
             background = GradientDrawable().apply {
                 setColor(Color.TRANSPARENT)
-                cornerRadius = dp(activity, 12f).toFloat()
+                cornerRadius = dp(activity, 14f).toFloat()
                 setStroke(dp(activity, if (hasFocus) 2f else 1f), if (hasFocus) p.primary else p.outline)
             }
         }
@@ -498,9 +501,9 @@ object GeminiSheetHelper {
     }
 
     /**
-     * Exact replica of Google Gemini Android's `ThreadsActionsBottomSheetStyle` action row:
-     * flat borderless 56dp height, 20dp horizontal padding, 24dp leading Lumi icon with 16dp gap,
-     * 16sp `google-sans` BodyLarge label, and subtle M3 ripple.
+     * Exact 1:1 replica of Google Gemini Android's `bmgw.e` Compose action sheet item:
+     * flat borderless `56dp` height, `24dp` horizontal padding, `24dp` leading Lumi icon
+     * with `16dp` gap, `17.5sp` `google-sans` regular `#F2F2F2` label, and subtle M3 ripple.
      */
     fun makeSheetListRow(
         activity: Activity,
@@ -514,11 +517,11 @@ object GeminiSheetHelper {
     ): LinearLayout = LinearLayout(activity).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = dp(activity, 52f)
-        setPadding(dp(activity, 20f), dp(activity, 12f), dp(activity, 20f), dp(activity, 12f))
+        minimumHeight = dp(activity, 56f)
+        setPadding(dp(activity, 24f), dp(activity, 14f), dp(activity, 24f), dp(activity, 14f))
         val shape = GradientDrawable().apply {
             setColor(if (highlighted) p.surfaceContainer else Color.TRANSPARENT)
-            cornerRadius = dp(activity, 12f).toFloat()
+            cornerRadius = dp(activity, 4f).toFloat()
         }
         background = withRipple(shape, p.ripple)
         layoutParams = LinearLayout.LayoutParams(
@@ -548,7 +551,7 @@ object GeminiSheetHelper {
 
         addView(TextView(activity).apply {
             text = label
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17.5f)
             typeface = Typeface.create(if (highlighted) "google-sans-medium" else "google-sans", Typeface.NORMAL)
             setTextColor(fgColor)
             maxLines = 1
@@ -558,7 +561,7 @@ object GeminiSheetHelper {
         if (!trailing.isNullOrBlank()) {
             addView(TextView(activity).apply {
                 text = trailing
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 setTextColor(if (highlighted) p.primary else p.textSecondary)
                 typeface = Typeface.create("google-sans-medium", Typeface.NORMAL)
                 setPadding(dp(activity, 12f), 0, 0, 0)

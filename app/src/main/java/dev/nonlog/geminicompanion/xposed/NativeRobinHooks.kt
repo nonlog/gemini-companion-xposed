@@ -42,6 +42,8 @@ object NativeRobinHooks {
     private const val MOVE_TO_PROJECT_ICON_RES_ID = 2131232274
     private const val REMOVE_FROM_PROJECT_TEXT_RES_ID = 2132083507
     private const val REMOVE_FROM_PROJECT_ICON_RES_ID = 2131232566
+    private const val USAGE_LIMITS_VM_CLASS =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.usagelimits.UsageLimitsViewModel"
 
     data class KnownThread(
         val normConvId: String,
@@ -107,65 +109,134 @@ object NativeRobinHooks {
     private val usageLimitsVmByActivity: MutableMap<Activity, Any> = Collections.synchronizedMap(WeakHashMap())
 
     @Volatile
+    private var latestUsageLimitsProvider: Any? = null
+
+    @Volatile
+    private var cachedProviderOwner: Any? = null
+
+    @Volatile
+    private var cachedProviderVm: Any? = null
+
+    @Volatile
     private var lastQuotaRefreshAtMs: Long = 0L
+
+    private fun tryCreateViewModelFromOwner(owner: Any, vmClass: Class<*>): Any? {
+        return runCatching {
+            val factory = owner.javaClass.getMethod("getDefaultViewModelProviderFactory").invoke(owner)
+                ?: return null
+            val extras = runCatching {
+                owner.javaClass.getMethod("getDefaultViewModelCreationExtras").invoke(owner)
+            }.getOrNull()
+            val vmBase = vmClass.superclass
+            if (extras != null) {
+                val create2 = factory.javaClass.methods.firstOrNull { m ->
+                    m.parameterCount == 2 &&
+                        m.parameterTypes[0] == Class::class.java &&
+                        m.parameterTypes[1].isInstance(extras) &&
+                        (vmBase == null || vmBase.isAssignableFrom(m.returnType) || m.returnType == Any::class.java)
+                }
+                if (create2 != null) {
+                    runCatching { create2.invoke(factory, vmClass, extras) }.getOrNull()?.let { return it }
+                }
+            }
+            val create1 = factory.javaClass.methods.firstOrNull { m ->
+                m.parameterCount == 1 &&
+                    m.parameterTypes[0] == Class::class.java &&
+                    (vmBase == null || vmBase.isAssignableFrom(m.returnType) || m.returnType == Any::class.java)
+            }
+            create1?.invoke(factory, vmClass)
+        }.getOrNull()
+    }
+
+    private fun collectFragmentsRecursively(fm: Any, out: MutableList<Any>, depth: Int = 0) {
+        if (depth > 5) return
+        val frags = runCatching {
+            fm.javaClass.getMethod("getFragments").invoke(fm) as? List<*>
+        }.getOrNull() ?: return
+        for (f in frags.filterNotNull()) {
+            out.add(f)
+            val childFm = runCatching {
+                f.javaClass.getMethod("getChildFragmentManager").invoke(f)
+            }.getOrNull()
+            if (childFm != null) {
+                collectFragmentsRecursively(childFm, out, depth + 1)
+            }
+        }
+    }
 
     /**
      * Fetches live 5h/7d quota directly via Gemini's Hilt-injected UsageLimitsViewModel.c(Context)
-     * in the background without ever opening Settings → Usage limits.
+     * in the background without ever opening Settings → Usage limits:
+     * 1. Primary path: invokes Hilt's `xty.aT()` `Provider<UsageLimitsViewModel>` (`hsfw.hX()`)
+     *    captured automatically on Robin cold start.
+     * 2. Fallback path: walks active Robin Hilt Fragments' `getDefaultViewModelProviderFactory()`.
      * The resulting `clfq` emission is automatically captured by [installQuotaHooks].
      */
-    fun triggerBackgroundQuotaRefresh(activity: Activity, force: Boolean = false): Boolean {
+    fun triggerBackgroundQuotaRefresh(activity: Activity? = null, force: Boolean = false): Boolean {
         val now = System.currentTimeMillis()
-        if (!force && now - lastQuotaRefreshAtMs < 60_000L) return true
+        if (!force && now - lastQuotaRefreshAtMs < 45_000L) return true
+        val ctx = activity ?: appContext ?: return false
+        val cl = ctx.classLoader ?: return false
         lastQuotaRefreshAtMs = now
 
         return runCatching {
-            val cl = activity.classLoader ?: return false
-            val vmClass = Class.forName(
-                "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.usagelimits.UsageLimitsViewModel",
-                false,
-                cl,
-            )
-            val vm = usageLimitsVmByActivity[activity] ?: run {
-                val factory = activity.javaClass.getMethod("getDefaultViewModelProviderFactory").invoke(activity)
-                    ?: error("null ViewModelProvider.Factory")
-                val extras = runCatching {
-                    activity.javaClass.getMethod("getDefaultViewModelCreationExtras").invoke(activity)
-                }.getOrNull()
+            val vmClass = Class.forName(USAGE_LIMITS_VM_CLASS, false, cl)
 
-                val vmBase = vmClass.superclass
-                val create2 = if (extras != null) {
-                    factory.javaClass.methods.firstOrNull { m ->
-                        m.parameterCount == 2 &&
-                            m.parameterTypes[0] == Class::class.java &&
-                            m.parameterTypes[1].isInstance(extras) &&
-                            (vmBase == null || vmBase.isAssignableFrom(m.returnType) || m.returnType == Any::class.java)
+            val vm: Any = run {
+                // 1. Prefer creating a dedicated ViewModel via the active Robin Hilt Fragment's factory
+                //    so its Hilt ViewModelLifecycle / CoroutineScope (`hwht`) stays alive permanently.
+                val fromActivity = if (activity != null) {
+                    usageLimitsVmByActivity[activity] ?: run {
+                        val candidates = ArrayList<Any>()
+                        runCatching {
+                            val sfm = activity.javaClass.getMethod("getSupportFragmentManager").invoke(activity)
+                            if (sfm != null) collectFragmentsRecursively(sfm, candidates)
+                        }
+                        candidates.add(activity)
+                        val created = candidates.asReversed().firstNotNullOfOrNull { owner ->
+                            tryCreateViewModelFromOwner(owner, vmClass)
+                        }
+                        if (created != null) {
+                            usageLimitsVmByActivity[activity] = created
+                        }
+                        created
                     }
                 } else {
                     null
                 }
-                val create1 = factory.javaClass.methods.firstOrNull { m ->
-                    m.parameterCount == 1 &&
-                        m.parameterTypes[0] == Class::class.java &&
-                        (vmBase == null || vmBase.isAssignableFrom(m.returnType) || m.returnType == Any::class.java)
-                }
 
-                val created = when {
-                    create2 != null -> create2.invoke(factory, vmClass, extras)
-                    create1 != null -> create1.invoke(factory, vmClass)
-                    else -> error("No compatible create() on ${factory.javaClass.name}")
-                } ?: error("Factory returned null UsageLimitsViewModel")
-                usageLimitsVmByActivity[activity] = created
-                created
+                if (fromActivity != null) {
+                    fromActivity
+                } else {
+                    // 2. Fallback / cold-start path: invoke latest active Hilt `xty.aT()` Provider (`hsfw.hX()`)
+                    val provider = latestUsageLimitsProvider
+                        ?: error("No Hilt Fragment or UsageLimitsViewModel provider ready yet")
+                    val existing = if (cachedProviderOwner === provider) cachedProviderVm else null
+                    if (existing != null) {
+                        existing
+                    } else {
+                        val getMethod = runCatching { provider.javaClass.getMethod("hX") }.getOrNull()
+                            ?: provider.javaClass.methods.firstOrNull { m ->
+                                m.parameterCount == 0 && m.returnType == Any::class.java && m.name != "toString" && m.name != "clone"
+                            }
+                            ?: error("No provider getter on ${provider.javaClass.name}")
+                        val created = getMethod.invoke(provider)
+                            ?: error("Hilt provider returned null UsageLimitsViewModel")
+                        cachedProviderOwner = provider
+                        cachedProviderVm = created
+                        created
+                    }
+                }
             }
 
             val fetchMethod = vmClass.getMethod("c", Context::class.java)
-            fetchMethod.invoke(vm, activity)
-            xlog(Log.INFO, "Triggered background UsageLimitsViewModel.c() refresh (force=$force)")
+            fetchMethod.invoke(vm, ctx)
+            xlog(Log.INFO, "Triggered background UsageLimitsViewModel.c() refresh (force=$force, viaProvider=${latestUsageLimitsProvider != null})")
             true
         }.onFailure { t ->
-            xlog(Log.WARN, "Background quota refresh unavailable: ${t.javaClass.simpleName}: ${t.message}")
-            if (force) lastQuotaRefreshAtMs = 0L
+            val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+            xlog(Log.WARN, "Background quota refresh deferred: ${cause.javaClass.simpleName}: ${cause.message}")
+            lastQuotaRefreshAtMs = 0L
         }.getOrDefault(false)
     }
 
@@ -217,8 +288,11 @@ object NativeRobinHooks {
         val m = xposedRef
         if (m != null) {
             if (tr != null) m.log(priority, TAG, msg, tr) else m.log(priority, TAG, msg)
-        } else {
-            if (tr != null) Log.e(TAG, msg, tr) else Log.i(TAG, msg)
+        }
+        when {
+            priority >= Log.ERROR -> if (tr != null) Log.e(TAG, msg, tr) else Log.e(TAG, msg)
+            priority == Log.WARN -> if (tr != null) Log.w(TAG, msg, tr) else Log.w(TAG, msg)
+            else -> Log.i(TAG, msg)
         }
     }
 
@@ -1185,6 +1259,41 @@ object NativeRobinHooks {
                     }
                     res
                 }
+
+            // Capture Hilt's ViewModelCImpl (`xty.aT()`) Provider<UsageLimitsViewModel> automatically on Robin startup
+            runCatching {
+                val xtyClass = Class.forName("xty", false, cl)
+                val mapMethods = xtyClass.declaredMethods.filter { m ->
+                    m.parameterCount == 0 && Map::class.java.isAssignableFrom(m.returnType)
+                }
+                for (mapMethod in mapMethods) {
+                    mapMethod.isAccessible = true
+                    module.hook(mapMethod)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val mapRes = chain.proceed()
+                            runCatching {
+                                val map = mapRes as? Map<*, *> ?: return@runCatching
+                                val provider = map[USAGE_LIMITS_VM_CLASS] ?: return@runCatching
+                                val isNewProvider = latestUsageLimitsProvider !== provider
+                                latestUsageLimitsProvider = provider
+                                if (isNewProvider) {
+                                    xlog(Log.INFO, "Captured Hilt UsageLimitsViewModel provider from xty.${mapMethod.name}()")
+                                    mainHandler.postDelayed({
+                                        val s = ensureFreshCache()?.first
+                                        if (s == null || (s.enabled && s.quotaCardEnabled)) {
+                                            triggerBackgroundQuotaRefresh(activity = null, force = true)
+                                        }
+                                    }, 950L)
+                                }
+                            }
+                            mapRes
+                        }
+                }
+                xlog(Log.INFO, "Installed Hilt ViewModelCImpl (xty) provider hook (${mapMethods.size} map methods)")
+            }.onFailure { t ->
+                xlog(Log.WARN, "xty Hilt provider hook skipped: ${t.message}")
+            }
 
             quotaInstalled.set(true)
             xlog(Log.INFO, "Installed native UsageLimitsViewModel (clfq) quota hook")

@@ -125,6 +125,13 @@ class GeminiOverlayController(
         settings = CompanionBridge.loadSettings(activity)
         bindNativeCallbacks()
         NativeRobinHooks.notifyStateChanged(activity)
+        if (settings.enabled && settings.quotaCardEnabled) {
+            mainHandler.postDelayed({
+                if (!destroyed && !activity.isFinishing) {
+                    NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = false)
+                }
+            }, 900L)
+        }
         scheduleSync(delayMs = 180L)
     }
 

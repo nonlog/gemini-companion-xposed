@@ -55,4 +55,13 @@ class ProjectModelsTest {
         val removed = reimported.removeChat(convId = "c919fcece40da601")
         assertNull(removed.findProjectForChat(convId = "c919fcece40da601"))
     }
+
+    @Test
+    fun iconCatalogHas42LumiIconsSyncedWithDesktop() {
+        val all = dev.nonlog.geminicompanion.model.ProjectIconCatalog.ALL
+        assertEquals(42, all.size)
+        assertEquals("desktop", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("desktop"))
+        assertEquals("server", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("server"))
+        assertEquals("agent", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("agent"))
+    }
 }
