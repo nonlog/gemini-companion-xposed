@@ -117,8 +117,9 @@ class QuotaCardOverlay(
         TypedValue.COMPLEX_UNIT_DIP, v, activity.resources.displayMetrics
     ).toInt()
 
-    private fun isDarkTheme(): Boolean {
-        val mask = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+    private fun isDarkTheme(drawerContainer: ViewGroup? = null): Boolean {
+        val ctx = drawerContainer?.context ?: activity
+        val mask = ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         return mask == Configuration.UI_MODE_NIGHT_YES
     }
 
@@ -154,8 +155,9 @@ class QuotaCardOverlay(
         // Only inspect while drawer isn't mid-slide offscreen
         val slidesettled = kotlin.math.abs(drawerLeft) <= dp(8f)
 
-        // Google SideNav static ckur footer sits above gesture navigation bar insets (up to ~128dp from bottom)
-        val footerZoneTop = drawerTop + drawerH - dp(136f)
+        // Google SideNav LazyColumn overlaps the top of drawerH - 136dp!
+        // Match ONLY the static bottom profile footer Row (`Settings` + `Adam`/`ULTRA`), which sits in the bottom 88dp.
+        val footerZoneTop = drawerTop + drawerH - dp(92f)
         val settingsNode = drawerNodes.lastOrNull {
             it.bounds.top >= footerZoneTop && (
                 it.contentDesc.equals("Settings", ignoreCase = true) ||
@@ -173,9 +175,9 @@ class QuotaCardOverlay(
             add("plus")
         }
 
-        val settingsLeft = settingsNode?.bounds?.left ?: (drawerLeft + drawerW - dp(56f))
-        val bandTop = settingsNode?.bounds?.top?.minus(dp(18f)) ?: footerZoneTop
-        val bandBottom = settingsNode?.bounds?.bottom?.plus(dp(18f)) ?: (drawerTop + drawerH)
+        val settingsLeft = settingsNode?.bounds?.left ?: (drawerLeft + drawerW - dp(68f))
+        val bandTop = settingsNode?.bounds?.top?.minus(dp(12f)) ?: footerZoneTop
+        val bandBottom = settingsNode?.bounds?.bottom?.plus(dp(14f)) ?: (drawerTop + drawerH)
 
         // Match ONLY static footer profile labels ("Adam", "ULTRA") in the same vertical footer row
         val profileNodes = drawerNodes.filter { n ->
@@ -183,12 +185,12 @@ class QuotaCardOverlay(
             txt.isNotEmpty() &&
                 n.bounds.top >= bandTop &&
                 n.bounds.bottom <= bandBottom &&
-                n.bounds.right < settingsLeft - dp(20f) &&
-                (knownProfileLabels.contains(txt.lowercase()) || (txt.length <= 16 && n.bounds.left in (drawerLeft + dp(56f))..(drawerLeft + dp(148f))))
+                n.bounds.right < settingsLeft - dp(24f) &&
+                (knownProfileLabels.contains(txt.lowercase()) || (txt.length <= 16 && n.bounds.left in (drawerLeft + dp(76f))..(drawerLeft + dp(148f))))
         }
 
         val profileRight = profileNodes.maxOfOrNull { it.bounds.right }
-            ?: (drawerLeft + dp(136f))
+            ?: (drawerLeft + dp(142f))
 
         val profileCenterY = if (profileNodes.isNotEmpty()) {
             (profileNodes.minOf { it.bounds.top } + profileNodes.maxOf { it.bounds.bottom }) / 2
@@ -197,18 +199,10 @@ class QuotaCardOverlay(
         }
 
         val centerYScreen = when {
-            settingsNode != null && profileCenterY != null -> {
-                // Both anchors found: average if close, otherwise trust the vertically-centered Settings gear icon
-                val gearCy = settingsNode.bounds.centerY()
-                if (kotlin.math.abs(gearCy - profileCenterY) <= dp(10f)) {
-                    (gearCy + profileCenterY) / 2
-                } else {
-                    gearCy
-                }
-            }
+            settingsNode != null && profileCenterY != null -> (settingsNode.bounds.centerY() + profileCenterY) / 2
             settingsNode != null -> settingsNode.bounds.centerY()
             profileCenterY != null -> profileCenterY
-            else -> drawerTop + drawerH - dp(56f)
+            else -> drawerTop + drawerH - dp(46f)
         }
 
         badge.measure(
@@ -218,13 +212,13 @@ class QuotaCardOverlay(
         val badgeW = badge.measuredWidth.coerceAtLeast(dp(106f))
         val badgeH = badge.measuredHeight.coerceAtLeast(dp(30f))
 
-        val gapLeft = (profileRight - drawerLeft) + dp(12f)
-        val gapRight = (settingsLeft - drawerLeft) - dp(12f)
+        val gapLeft = (profileRight - drawerLeft) + dp(10f)
+        val gapRight = (settingsLeft - drawerLeft) - dp(10f)
         val availableGap = (gapRight - gapLeft).coerceAtLeast(badgeW)
         val targetLeft = (gapLeft + (availableGap - badgeW) / 2)
-            .coerceIn(dp(128f), (drawerW - badgeW - dp(56f)).coerceAtLeast(dp(128f)))
-        val minTop = (drawerH - dp(136f)).coerceAtLeast(0)
-        val maxTop = (drawerH - badgeH - dp(6f)).coerceAtLeast(minTop)
+            .coerceIn(dp(132f), (drawerW - badgeW - dp(60f)).coerceAtLeast(dp(132f)))
+        val minTop = (drawerH - dp(84f)).coerceAtLeast(0)
+        val maxTop = (drawerH - badgeH - dp(12f)).coerceAtLeast(minTop)
         val targetTop = (centerYScreen - drawerTop - badgeH / 2)
             .coerceIn(minTop, maxTop)
 
@@ -274,15 +268,20 @@ class QuotaCardOverlay(
             return existing
         }
 
-        val dark = isDarkTheme()
+        val dark = isDarkTheme(drawerContainer)
+        val surfaceTint = if (dark) Color.parseColor("#131314") else Color.parseColor("#F8FAFD")
         val textColor = if (dark) Color.parseColor("#C4C7C5") else Color.parseColor("#444746")
         val trackColor = if (dark) Color.parseColor("#333537") else Color.parseColor("#DDE3EA")
 
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4f), dp(2f), dp(4f), dp(2f))
-            background = null
+            setPadding(dp(6f), dp(3f), dp(6f), dp(3f))
+            // Solid footer-matching surface prevents scrolled LazyColumn text from bleeding through behind 5h/7d!
+            background = GradientDrawable().apply {
+                setColor(surfaceTint)
+                cornerRadius = dp(8f).toFloat()
+            }
             elevation = 0f
             isClickable = true
             isFocusable = true
@@ -371,7 +370,12 @@ class QuotaCardOverlay(
 
     private fun renderBadge(settings: CompanionSettings) {
         val snap = latestQuota
-        val dark = isDarkTheme()
+        val dark = isDarkTheme(badgeContainer?.parent as? ViewGroup)
+        val surfaceTint = if (dark) Color.parseColor("#131314") else Color.parseColor("#F8FAFD")
+        val textColor = if (dark) Color.parseColor("#C4C7C5") else Color.parseColor("#444746")
+        (badgeContainer?.background as? GradientDrawable)?.setColor(surfaceTint)
+        row5hVal?.setTextColor(textColor)
+        rowWkVal?.setTextColor(textColor)
         val trackWidthPx = dp(48f)
 
         fun updateRow(win: QuotaWindow?, fill: View?, tv: TextView?, defaultHex: String) {

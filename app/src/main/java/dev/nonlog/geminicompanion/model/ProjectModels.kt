@@ -87,30 +87,45 @@ data class ProjectStoreState(
         return null
     }
 
-    fun createProject(name: String, color: String? = null, iconId: Int = 1): Pair<ProjectStoreState, ProjectFolder?> {
+    fun createProject(name: String, color: String? = null, iconId: Int = 1, icon: String = ""): Pair<ProjectStoreState, ProjectFolder?> {
         val clean = name.trim().take(60)
         if (clean.isEmpty()) return this to null
+        val spec = ProjectIconCatalog.specFor(icon, iconId)
         val folder = ProjectFolder(
             id = "proj_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().take(4)}",
             name = clean,
             color = ProjectPalette.pick(color, projects.size),
             collapsed = false,
             items = emptyList(),
-            iconId = iconId.coerceIn(1, 19),
+            iconId = spec.fallbackGtanId.coerceIn(1, 19),
+            icon = spec.key,
         )
         return copy(sectionCollapsed = false, projects = projects + folder) to folder
     }
 
-    fun updateProject(projectId: String, name: String? = null, color: String? = null, collapsed: Boolean? = null, iconId: Int? = null): ProjectStoreState {
+    fun updateProject(
+        projectId: String,
+        name: String? = null,
+        color: String? = null,
+        collapsed: Boolean? = null,
+        iconId: Int? = null,
+        icon: String? = null,
+    ): ProjectStoreState {
         return copy(
             projects = projects.map { p ->
                 if (p.id != projectId) p
-                else p.copy(
-                    name = name?.trim()?.take(60)?.takeIf { it.isNotEmpty() } ?: p.name,
-                    color = if (color != null) ProjectPalette.pick(color) else p.color,
-                    collapsed = collapsed ?: p.collapsed,
-                    iconId = iconId?.coerceIn(1, 19) ?: p.iconId,
-                )
+                else {
+                    val nextSpec = if (icon != null || iconId != null) {
+                        ProjectIconCatalog.specFor(icon ?: p.icon, iconId ?: p.iconId)
+                    } else null
+                    p.copy(
+                        name = name?.trim()?.take(60)?.takeIf { it.isNotEmpty() } ?: p.name,
+                        color = if (color != null) ProjectPalette.pick(color) else p.color,
+                        collapsed = collapsed ?: p.collapsed,
+                        iconId = nextSpec?.fallbackGtanId?.coerceIn(1, 19) ?: p.iconId,
+                        icon = nextSpec?.key ?: p.icon,
+                    )
+                }
             }
         )
     }
@@ -214,17 +229,11 @@ data class ProjectStoreState(
                     }
                     val color = ProjectPalette.pick(po.optString("color", ""), i)
                     val collapsed = po.optBoolean("collapsed", false)
-                    val icon = po.optString("icon", "").trim()
-                    val defaultIconId = when (icon.lowercase(Locale.US)) {
-                        "code", "terminal", "server", "database", "bug", "wrench" -> 12
-                        "science", "bolt", "cpu", "book", "lightbulb", "search" -> 14
-                        "payments" -> 6
-                        "star", "sparkle", "rocket", "palette", "music", "flag" -> 19
-                        else -> 1
-                    }
-                    val rawIconId = po.optInt("iconId", defaultIconId).coerceIn(1, 19)
-                    // Avoid filled-black briefcase (id 4); normalize to clean outlined icon
-                    val iconId = if (rawIconId == 4) defaultIconId else rawIconId
+                    val rawIcon = po.optString("icon", "").trim()
+                    val rawIconId = po.optInt("iconId", 1).coerceIn(1, 19)
+                    val spec = ProjectIconCatalog.specFor(rawIcon, rawIconId)
+                    val icon = spec.key
+                    val iconId = spec.fallbackGtanId.coerceIn(1, 19)
                     val itemsArr = po.optJSONArray("items")
                     val items = mutableListOf<ProjectChatItem>()
                     val seenConvs = mutableSetOf<String>()

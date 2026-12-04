@@ -13,8 +13,8 @@ android {
         applicationId = "dev.nonlog.geminicompanion"
         minSdk = 28
         targetSdk = 36
-        versionCode = 401
-        versionName = "0.4.1"
+        versionCode = 500
+        versionName = "0.5.0"
     }
 
     buildTypes {

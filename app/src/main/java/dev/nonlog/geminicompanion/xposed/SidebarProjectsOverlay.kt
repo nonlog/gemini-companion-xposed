@@ -5,19 +5,23 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.util.TypedValue
+import android.view.Gravity
 import android.view.ViewGroup
-import android.widget.HorizontalScrollView
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import dev.nonlog.geminicompanion.model.CompanionSettings
 import dev.nonlog.geminicompanion.model.ProjectFolder
+import dev.nonlog.geminicompanion.model.ProjectIconCatalog
 import dev.nonlog.geminicompanion.model.ProjectPalette
 import dev.nonlog.geminicompanion.model.ProjectStoreState
 import dev.nonlog.geminicompanion.storage.CompanionBridge
@@ -27,29 +31,18 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Pure native Compose Sidebar Projects controller & Material 3 Bottom Sheet flows:
+ * Pure native Compose Sidebar Projects controller & authentic Google Gemini Bottom Sheet flows:
  * - Zero fake View overlays on the sidebar (100% rendered inside Gemini's own Jetpack Compose
- *   SideNav `LazyColumn` via [NativeRobinHooks] using `ckup`, `ckuo`, `ckuv`, and `ckuw`).
- * - Authentic Google Material 3 Blue edge-to-edge bottom sheets for creating/editing folders,
- *   moving chats, and bi-directional WebDAV sync.
+ *   SideNav `LazyColumn` via [NativeRobinHooks] using `ckup`, `ckuo`, `ckuv`, `ckuw`, and `clbu`
+ *   with 36 authentic Google Lumi 24dp outlined drawables).
+ * - Action sheets replicate Google's own `ThreadsActionsBottomSheetStyle` (flat borderless
+ *   56dp rows with 24dp leading Lumi vector icons, zero boxed colored cards).
  */
 class SidebarProjectsOverlay(
     private val activity: Activity,
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
     private val onSettingsChanged: (CompanionSettings) -> Unit = {},
 ) {
-    private data class IconOption(val iconId: Int, val label: String)
-
-    companion object {
-        private val ICON_OPTIONS = listOf(
-            IconOption(1, "Folder"),
-            IconOption(12, "Code"),
-            IconOption(14, "Research"),
-            IconOption(6, "Finance"),
-            IconOption(19, "Star"),
-        )
-    }
-
     private val syncExecutor = Executors.newSingleThreadExecutor()
     private val syncInFlight = AtomicBoolean(false)
 
@@ -61,6 +54,8 @@ class SidebarProjectsOverlay(
     private var pendingNewChatProjectId: String? = null
     private var pendingNewChatFromConvId: String = ""
     private var pendingNewChatAt: Long = 0L
+
+    private fun lumiIcon(vararg names: String) = ProjectIconCatalog.resolveNamedHostDrawable(activity, *names)
 
     fun updateCurrentChatContext(convId: String?, title: String?) {
         if (!convId.isNullOrBlank()) latestCurrentConvId = ProjectStoreState.normalizeConvId(convId)
@@ -139,25 +134,29 @@ class SidebarProjectsOverlay(
 
         GeminiSheetHelper.showBottomSheet(
             activity,
-            "Move to project",
-            cleanTitle,
+            title = "Move to project",
+            subtitle = cleanTitle,
+            edgeToEdgeList = true,
         ) { sheet, body, p ->
             if (state.projects.isEmpty()) {
                 body.addView(TextView(activity).apply {
-                    text = "No projects yet. Create a folder below to add this chat."
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    text = "No projects yet. Create one below to add this chat."
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                     setTextColor(p.textSecondary)
-                    setPadding(0, dp(2f), 0, dp(12f))
+                    setPadding(dp(20f), dp(8f), dp(20f), dp(14f))
                 })
             } else {
                 for (proj in state.projects) {
                     val isCurrent = currentAssigned?.id == proj.id
+                    val iconId = ProjectIconCatalog.resolveHostDrawableId(activity, proj.icon, proj.iconId)
+                    val iconDrawable = if (iconId != 0) runCatching { activity.getDrawable(iconId)?.mutate() }.getOrNull() else null
                     body.addView(
                         GeminiSheetHelper.makeSheetListRow(
                             activity,
                             proj.name,
                             p,
-                            trailing = if (isCurrent) "Current · ✓" else "${proj.items.size}",
+                            icon = iconDrawable,
+                            trailing = if (isCurrent) "✓" else "${proj.items.size}",
                             highlighted = isCurrent,
                         ) {
                             val next = CompanionBridge.loadProjects(activity)
@@ -177,6 +176,7 @@ class SidebarProjectsOverlay(
                         activity,
                         "Remove from ${currentAssigned.name}",
                         p,
+                        icon = lumiIcon("assistant_lumi_icons_undo_24", "assistant_lumi_icons_close_24"),
                         danger = true,
                     ) {
                         val next = CompanionBridge.loadProjects(activity)
@@ -188,24 +188,20 @@ class SidebarProjectsOverlay(
                 )
             }
 
-            val newBtn = GeminiSheetHelper.makePillButton(
-                activity,
-                "+ New project & move here",
-                p,
-                tonal = true,
-            ) {
-                sheet.dismiss()
-                showCreateOrRenameSheet(
-                    existing = null,
-                    pendingAssignChat = normId to cleanTitle,
-                )
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = dp(6f) }
-            }
-            body.addView(newBtn)
+            body.addView(
+                GeminiSheetHelper.makeSheetListRow(
+                    activity,
+                    "New project & move here",
+                    p,
+                    icon = lumiIcon("assistant_lumi_icons_add_24"),
+                ) {
+                    sheet.dismiss()
+                    showCreateOrRenameSheet(
+                        existing = null,
+                        pendingAssignChat = normId to cleanTitle,
+                    )
+                }
+            )
         }
     }
 
@@ -223,11 +219,16 @@ class SidebarProjectsOverlay(
 
     fun showProjectsMenuSheet() {
         val settings = CompanionBridge.loadSettings(activity)
-        GeminiSheetHelper.showBottomSheet(activity, "Projects", "Sync & display options") { sheet, body, p ->
+        GeminiSheetHelper.showBottomSheet(
+            activity,
+            title = "Projects options",
+            edgeToEdgeList = true,
+        ) { sheet, body, p ->
             body.addView(GeminiSheetHelper.makeSheetListRow(
                 activity,
                 "WebDAV Sync",
                 p,
+                icon = lumiIcon("gs_cloud_rond100_vd_theme_24", "assistant_lumi_icons_public_24"),
                 trailing = if (settings.hasValidWebDav) "Configured" else "Set up",
                 highlighted = settings.hasValidWebDav,
             ) {
@@ -235,7 +236,12 @@ class SidebarProjectsOverlay(
                 showWebDavSheet()
             })
             if (settings.hasValidWebDav) {
-                body.addView(GeminiSheetHelper.makeSheetListRow(activity, "Sync WebDAV now", p) {
+                body.addView(GeminiSheetHelper.makeSheetListRow(
+                    activity,
+                    "Sync WebDAV now",
+                    p,
+                    icon = lumiIcon("assistant_lumi_icons_autorenew_24"),
+                ) {
                     sheet.dismiss()
                     triggerWebDavSync(settings, showToast = true)
                 })
@@ -244,21 +250,31 @@ class SidebarProjectsOverlay(
                 activity,
                 "Replace Notebooks section",
                 p,
+                icon = lumiIcon("assistant_lumi_icons_side_nav_24", "assistant_lumi_icons_tune_24"),
                 trailing = if (settings.replaceNotebooks) "ON" else "OFF",
-                highlighted = settings.replaceNotebooks,
             ) {
                 val next = settings.copy(replaceNotebooks = !settings.replaceNotebooks)
                 CompanionBridge.saveSettings(activity, next)
                 onSettingsChanged(next)
                 sheet.dismiss()
             })
-            body.addView(GeminiSheetHelper.makeSheetListRow(activity, "Copy Projects JSON", p) {
+            body.addView(GeminiSheetHelper.makeSheetListRow(
+                activity,
+                "Copy Projects JSON",
+                p,
+                icon = lumiIcon("assistant_lumi_icons_copy_24"),
+            ) {
                 val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("Gemini Projects", CompanionBridge.loadProjects(activity).toJsonString(2)))
                 Toast.makeText(activity, "Copied Projects JSON", Toast.LENGTH_SHORT).show()
                 sheet.dismiss()
             })
-            body.addView(GeminiSheetHelper.makeSheetListRow(activity, "Import Projects JSON from clipboard", p) {
+            body.addView(GeminiSheetHelper.makeSheetListRow(
+                activity,
+                "Import Projects JSON from clipboard",
+                p,
+                icon = lumiIcon("assistant_lumi_icons_upload_file_24"),
+            ) {
                 val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val raw = cm.primaryClip?.getItemAt(0)?.coerceToText(activity)?.toString().orEmpty()
                 val incoming = ProjectStoreState.fromJsonString(raw)
@@ -279,8 +295,8 @@ class SidebarProjectsOverlay(
         val settings = CompanionBridge.loadSettings(activity)
         GeminiSheetHelper.showBottomSheet(
             activity,
-            "WebDAV Sync",
-            "Shares gemini-projects.json with desktop Gemini Companion",
+            title = "WebDAV Sync",
+            subtitle = "Shares gemini-projects.json with desktop Gemini Companion",
         ) { sheet, body, p ->
             val urlIn = GeminiSheetHelper.makeOutlinedInput(activity, "Server URL (https://dav.example.com/dav)", settings.webdavUrl, p, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
             val userIn = GeminiSheetHelper.makeOutlinedInput(activity, "Username", settings.webdavUsername, p)
@@ -393,25 +409,60 @@ class SidebarProjectsOverlay(
         }
     }
 
+    /**
+     * Exact native Gemini Android action sheet (matches long-pressing a conversation in `All`):
+     * flat 56dp borderless rows with 24dp leading Google Lumi vector icons — zero boxed blue cards.
+     */
     private fun showFolderOptionsSheet(proj: ProjectFolder) {
-        GeminiSheetHelper.showBottomSheet(activity, proj.name, "${proj.items.size} conversations") { sheet, body, p ->
-            body.addView(GeminiSheetHelper.makeSheetListRow(activity, "New chat in ${proj.name}", p, highlighted = true) {
+        GeminiSheetHelper.showBottomSheet(
+            activity,
+            title = proj.name,
+            subtitle = "${proj.items.size} conversations",
+            edgeToEdgeList = true,
+        ) { sheet, body, p ->
+            body.addView(GeminiSheetHelper.makeSheetListRow(
+                activity,
+                "New chat in project",
+                p,
+                icon = lumiIcon("assistant_lumi_icons_gemini_chat_24", "assistant_lumi_icons_edit_square_24"),
+            ) {
                 sheet.dismiss()
                 startNewChatInProject(proj)
             })
-            body.addView(GeminiSheetHelper.makeSheetListRow(activity, "Add or remove chats", p) {
+            body.addView(GeminiSheetHelper.makeSheetListRow(
+                activity,
+                "Manage chats",
+                p,
+                icon = lumiIcon("assistant_lumi_icons_checklist_24", "assistant_lumi_icons_folder_open_24"),
+            ) {
                 sheet.dismiss()
                 showAddChatsSheet(proj)
             })
-            body.addView(GeminiSheetHelper.makeSheetListRow(activity, "Rename / Change icon", p) {
+            body.addView(GeminiSheetHelper.makeSheetListRow(
+                activity,
+                "Edit name & icon",
+                p,
+                icon = lumiIcon("assistant_lumi_icons_edit_24"),
+            ) {
                 sheet.dismiss()
                 showCreateOrRenameSheet(proj)
             })
-            body.addView(GeminiSheetHelper.makeSheetListRow(activity, "Sync & Projects options", p) {
+            body.addView(GeminiSheetHelper.makeSheetListRow(
+                activity,
+                "Projects & WebDAV sync",
+                p,
+                icon = lumiIcon("assistant_lumi_icons_tune_24"),
+            ) {
                 sheet.dismiss()
                 showProjectsMenuSheet()
             })
-            body.addView(GeminiSheetHelper.makeSheetListRow(activity, "Delete project", p, danger = true) {
+            body.addView(GeminiSheetHelper.makeSheetListRow(
+                activity,
+                "Delete project",
+                p,
+                icon = lumiIcon("assistant_lumi_icons_delete_24"),
+                danger = true,
+            ) {
                 val next = CompanionBridge.loadProjects(activity).deleteProject(proj.id)
                 CompanionBridge.saveProjects(activity, next)
                 notifyProjectsMutated(triggerSync = true)
@@ -454,7 +505,11 @@ class SidebarProjectsOverlay(
         val selectedKeys = HashSet<String>(proj.items.map { it.title.lowercase(Locale.US) })
         val selectedIds = HashSet<String>(proj.items.map { ProjectStoreState.normalizeConvId(it.convId) }.filter { it.isNotEmpty() })
 
-        GeminiSheetHelper.showBottomSheet(activity, "Manage chats · ${proj.name}") { sheet, body, p ->
+        GeminiSheetHelper.showBottomSheet(
+            activity,
+            title = "Manage chats · ${proj.name}",
+            edgeToEdgeList = true,
+        ) { sheet, body, p ->
             for ((cid, title) in entries) {
                 val key = title.lowercase(Locale.US)
                 val normCid = ProjectStoreState.normalizeConvId(cid)
@@ -463,6 +518,7 @@ class SidebarProjectsOverlay(
                     activity,
                     title,
                     p,
+                    icon = lumiIcon("assistant_lumi_icons_chat_bubble_24"),
                     trailing = if (isChecked) "✓" else "",
                     highlighted = isChecked,
                 ) {}
@@ -480,7 +536,10 @@ class SidebarProjectsOverlay(
                 }
                 body.addView(row)
             }
-            val saveBtn = GeminiSheetHelper.makePillButton(activity, "Save changes", p, primary = true) {
+            val btnWrap = FrameLayout(activity).apply {
+                setPadding(dp(20f), dp(10f), dp(20f), dp(4f))
+            }
+            val saveBtn = GeminiSheetHelper.makePillButton(activity, "Save", p, primary = true) {
                 var state = CompanionBridge.loadProjects(activity)
                 for ((cid, title) in entries) {
                     val key = title.lowercase(Locale.US)
@@ -500,97 +559,138 @@ class SidebarProjectsOverlay(
                 notifyProjectsMutated(triggerSync = true)
                 sheet.dismiss()
             }.apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = dp(8f)
-                }
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                )
             }
-            body.addView(saveBtn)
+            btnWrap.addView(saveBtn)
+            body.addView(btnWrap)
         }
     }
 
+    /**
+     * Visual 6-column Google Lumi vector icon grid (36 authentic icons rendered directly from
+     * Google App's own vector drawables, synced 1:1 with Desktop via `icon` key).
+     */
     fun showCreateOrRenameSheet(
         existing: ProjectFolder?,
         pendingAssignChat: Pair<String, String>? = null,
     ) {
         val currentState = CompanionBridge.loadProjects(activity)
         val selectedColor = existing?.color ?: ProjectPalette.pick(null, currentState.projects.size)
-        var selectedIconId = existing?.iconId ?: 1
+        var selectedIconKey = ProjectIconCatalog.normalizeKey(existing?.icon, existing?.iconId ?: 1)
 
         GeminiSheetHelper.showBottomSheet(
             activity,
-            if (existing == null) "New project" else "Edit project",
-            if (pendingAssignChat != null) "Will move '${pendingAssignChat.second}' into this project" else null,
+            title = if (existing == null) "New project" else "Edit project",
+            subtitle = if (pendingAssignChat != null) "Will move '${pendingAssignChat.second}' into this project" else null,
         ) { sheet, body, p ->
             val input = GeminiSheetHelper.makeOutlinedInput(
                 activity,
-                "Project name (e.g. Conduit, VPS)",
+                "Project name",
                 existing?.name.orEmpty(),
                 p,
             )
             body.addView(input)
 
-            val iconLabel = TextView(activity).apply {
-                text = "Sidebar icon"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            val selectedLabelTv = TextView(activity).apply {
+                val spec = ProjectIconCatalog.specFor(selectedIconKey)
+                text = "Icon · ${spec.label}"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 setTextColor(p.textSecondary)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = dp(4f); bottomMargin = dp(8f) }
+                ).apply { topMargin = dp(2f); bottomMargin = dp(10f) }
             }
-            body.addView(iconLabel)
+            body.addView(selectedLabelTv)
 
-            val hScroll = HorizontalScrollView(activity).apply {
-                isHorizontalScrollBarEnabled = false
+            val gridContainer = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = dp(16f) }
+                ).apply { bottomMargin = dp(14f) }
             }
-            val chipRow = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            val iconChips = ArrayList<Pair<Int, TextView>>()
-            fun refreshIconChips() {
-                for ((id, tv) in iconChips) {
-                    val active = id == selectedIconId
-                    tv.setTextColor(if (active) p.onPrimaryContainer else p.textSecondary)
-                    tv.background = GradientDrawable().apply {
-                        setColor(if (active) p.primaryContainer else p.surfaceContainer)
-                        cornerRadius = dp(99f).toFloat()
-                        if (!active) setStroke(dp(1f), p.outlineSubtle)
+
+            data class CellHolder(val key: String, val label: String, val cell: FrameLayout, val iv: ImageView)
+            val cells = ArrayList<CellHolder>(ProjectIconCatalog.ALL.size)
+
+            fun refreshGridSelection() {
+                for (h in cells) {
+                    val active = h.key == selectedIconKey
+                    if (active) selectedLabelTv.text = "Icon · ${h.label}"
+                    h.iv.drawable?.setTint(if (active) p.onPrimaryContainer else p.textPrimary)
+                    h.cell.background = GradientDrawable().apply {
+                        setColor(if (active) p.primaryContainer else Color.TRANSPARENT)
+                        cornerRadius = dp(14f).toFloat()
+                        if (active) {
+                            setStroke(dp(1.5f), p.primary)
+                        } else {
+                            setStroke(dp(1f), p.outlineSubtle)
+                        }
                     }
                 }
             }
-            for (opt in ICON_OPTIONS) {
-                val chip = TextView(activity).apply {
-                    text = opt.label
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    typeface = android.graphics.Typeface.create("google-sans-medium", android.graphics.Typeface.NORMAL)
-                    setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
-                    isClickable = true
+
+            val cols = 6
+            val specs = ProjectIconCatalog.ALL
+            var idx = 0
+            while (idx < specs.size) {
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
                     layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { marginEnd = dp(8f) }
-                    setOnClickListener {
-                        selectedIconId = opt.iconId
-                        refreshIconChips()
-                    }
+                    ).apply { bottomMargin = dp(8f) }
                 }
-                iconChips.add(opt.iconId to chip)
-                chipRow.addView(chip)
+                for (c in 0 until cols) {
+                    if (idx < specs.size) {
+                        val spec = specs[idx]
+                        val resId = ProjectIconCatalog.resolveHostDrawableId(activity, spec.key, spec.fallbackGtanId)
+                        val drawable = if (resId != 0) runCatching { activity.getDrawable(resId)?.mutate() }.getOrNull() else null
+                        val iv = ImageView(activity).apply {
+                            if (drawable != null) setImageDrawable(drawable)
+                            scaleType = ImageView.ScaleType.FIT_CENTER
+                            layoutParams = FrameLayout.LayoutParams(dp(22f), dp(22f), Gravity.CENTER)
+                        }
+                        val cell = FrameLayout(activity).apply {
+                            minimumHeight = dp(44f)
+                            contentDescription = spec.label
+                            isClickable = true
+                            isFocusable = true
+                            layoutParams = LinearLayout.LayoutParams(0, dp(44f), 1f).apply {
+                                if (c < cols - 1) marginEnd = dp(8f)
+                            }
+                            addView(iv)
+                            setOnClickListener {
+                                selectedIconKey = spec.key
+                                refreshGridSelection()
+                            }
+                        }
+                        cells.add(CellHolder(spec.key, spec.label, cell, iv))
+                        row.addView(cell)
+                    } else {
+                        row.addView(FrameLayout(activity).apply {
+                            layoutParams = LinearLayout.LayoutParams(0, dp(44f), 1f).apply {
+                                if (c < cols - 1) marginEnd = dp(8f)
+                            }
+                        })
+                    }
+                    idx++
+                }
+                gridContainer.addView(row)
             }
-            refreshIconChips()
-            hScroll.addView(chipRow)
-            body.addView(hScroll)
+            refreshGridSelection()
+            body.addView(gridContainer)
 
             val btnRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             }
             if (existing == null && pendingAssignChat == null) {
-                btnRow.addView(GeminiSheetHelper.makePillButton(activity, "Sync & Options", p, tonal = true) {
+                btnRow.addView(GeminiSheetHelper.makePillButton(activity, "Options", p, tonal = true) {
                     sheet.dismiss()
                     showProjectsMenuSheet()
                 }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8f) } })
@@ -603,16 +703,17 @@ class SidebarProjectsOverlay(
             btnRow.addView(GeminiSheetHelper.makePillButton(activity, if (existing == null) "Create" else "Save", p, primary = true) {
                 val name = input.text?.toString()?.trim().orEmpty()
                 if (name.isEmpty()) return@makePillButton
+                val spec = ProjectIconCatalog.specFor(selectedIconKey)
                 val cur = CompanionBridge.loadProjects(activity)
                 val next = if (existing == null) {
-                    val (st, created) = cur.createProject(name, selectedColor, selectedIconId)
+                    val (st, created) = cur.createProject(name, selectedColor, spec.fallbackGtanId, spec.key)
                     if (created != null && pendingAssignChat != null) {
                         st.assignChat(created.id, pendingAssignChat.first.ifEmpty { null }, pendingAssignChat.second)
                     } else {
                         st
                     }
                 } else {
-                    cur.updateProject(existing.id, name = name, color = selectedColor, iconId = selectedIconId)
+                    cur.updateProject(existing.id, name = name, color = selectedColor, iconId = spec.fallbackGtanId, icon = spec.key)
                 }
                 CompanionBridge.saveProjects(activity, next)
                 notifyProjectsMutated(triggerSync = true)

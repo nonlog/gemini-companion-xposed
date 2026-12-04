@@ -8,6 +8,7 @@ import android.os.Looper
 import android.util.Log
 import android.view.View
 import dev.nonlog.geminicompanion.model.CompanionSettings
+import dev.nonlog.geminicompanion.model.ProjectIconCatalog
 import dev.nonlog.geminicompanion.model.ProjectStoreState
 import dev.nonlog.geminicompanion.model.QuotaSnapshot
 import dev.nonlog.geminicompanion.model.QuotaWindow
@@ -100,6 +101,7 @@ object NativeRobinHooks {
     val knownThreadsByConvId = ConcurrentHashMap<String, KnownThread>()
     val knownThreadsByTitle = ConcurrentHashMap<String, KnownThread>()
     private val syntheticChatTargets = ConcurrentHashMap<String, SyntheticChatTarget>()
+    private val customProjectDrawableById = ConcurrentHashMap<String, Int>()
     private val autoHighSwitchedScopes: MutableSet<String> = Collections.synchronizedSet(HashSet())
     private val originalCkuyMap: MutableMap<Any, Any> = Collections.synchronizedMap(WeakHashMap())
     private val usageLimitsVmByActivity: MutableMap<Activity, Any> = Collections.synchronizedMap(WeakHashMap())
@@ -519,7 +521,14 @@ object NativeRobinHooks {
                             val isProjActive = activeConvId.isNotEmpty() && proj.items.any {
                                 ProjectStoreState.normalizeConvId(it.convId) == activeConvId
                             }
-                            val gtak = buildGtak("gxu_proj_${proj.id}", label, proj.iconId.coerceIn(1, 19))
+                            val gtakId = "gxu_proj_${proj.id}"
+                            appContext?.let { hCtx ->
+                                val customDrawableId = ProjectIconCatalog.resolveHostDrawableId(hCtx, proj.icon, proj.iconId)
+                                if (customDrawableId != 0) {
+                                    customProjectDrawableById[gtakId] = customDrawableId
+                                }
+                            }
+                            val gtak = buildGtak(gtakId, label, proj.iconId.coerceIn(1, 19))
                             val folderItem = ckuvCtor.newInstance(isProjActive, gtak, 7, false)
                             projectChildren.add(folderItem)
 
@@ -741,6 +750,36 @@ object NativeRobinHooks {
                     }
                     chain.proceed()
                 }
+
+            // 5. Hook clbu.<init>(hvzl, ckuv, int, hvzl, boolean, epag, int) -> Override any of the 36 Google Lumi/Symbols 24dp drawables per project!
+            runCatching {
+                val clbuClass = Class.forName("clbu", false, cl)
+                val clbuCtor = clbuClass.declaredConstructors.first { ctor ->
+                    ctor.parameterCount == 7 &&
+                        ctor.parameterTypes[1] == ckuvClass &&
+                        ctor.parameterTypes[2] == Int::class.javaPrimitiveType
+                }.apply { isAccessible = true }
+                val clbuFieldA = clbuClass.getDeclaredField("a").apply { isAccessible = true }
+                module.hook(clbuCtor)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val res = chain.proceed()
+                        runCatching {
+                            val thisObj = chain.thisObject ?: return@runCatching
+                            val ckuvArg = chain.getArg(1) ?: return@runCatching
+                            val gtak = ckuvFieldB.get(ckuvArg) ?: return@runCatching
+                            val gtakId = gtakFieldC.get(gtak) as? String ?: return@runCatching
+                            val customId = customProjectDrawableById[gtakId]
+                            if (customId != null && customId != 0) {
+                                clbuFieldA.setInt(thisObj, customId)
+                            }
+                        }
+                        res
+                    }
+                xlog(Log.INFO, "Installed clbu native Lumi icon drawable override hook (36 icons)")
+            }.onFailure { t ->
+                xlog(Log.WARN, "clbu icon override hook skipped: ${t.message}")
+            }
 
             sideNavInstalled.set(true)
             isSideNavHookActive = true
