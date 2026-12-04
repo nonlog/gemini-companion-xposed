@@ -67,7 +67,7 @@ object WebDavSyncClient {
             }
 
             val remote = remoteState
-            val merged = if (remote != null && remote.projects.isNotEmpty()) {
+            val merged = if (remote != null && (remote.projects.isNotEmpty() || remote.deletedProjects.isNotEmpty())) {
                 local.mergeFrom(remote)
             } else {
                 local

@@ -100,4 +100,26 @@ class ProjectModelsTest {
         assertEquals("deploy", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("vercel"))
         assertEquals("memory", dev.nonlog.geminicompanion.model.ProjectIconCatalog.normalizeKey("memory"))
     }
+
+    @Test
+    fun deleteProjectRecordsTombstonesAndPreventsResurrectionOnSyncMerge() {
+        val (s1, pOld) = ProjectStoreState().createProject("Windows 端通用管理", "#4c8df6", icon = "windows")
+        val (s2, pNew) = s1.createProject("Windows", "#4c8df6", icon = "windows")
+        assertNotNull(pOld)
+        assertNotNull(pNew)
+
+        // Delete old Chinese project locally
+        val localAfterDelete = s2.deleteProject(pOld!!.id, nowMs = pOld.updatedAt + 5_000L)
+        assertEquals(listOf("Windows"), localAfterDelete.projects.map { it.name })
+
+        // Merging stale remote (which still has the old Chinese project) must NOT resurrect it
+        val mergedAfterLocalDelete = localAfterDelete.mergeFrom(s2)
+        assertEquals(listOf("Windows"), mergedAfterLocalDelete.projects.map { it.name })
+
+        // Round-trip through JSON & propagate deletion to a stale client that still had old project
+        val syncedJson = mergedAfterLocalDelete.toJsonString()
+        val remoteWithTombstone = ProjectStoreState.fromJsonString(syncedJson)
+        val staleClientMerged = s2.mergeFrom(remoteWithTombstone)
+        assertEquals(listOf("Windows"), staleClientMerged.projects.map { it.name })
+    }
 }

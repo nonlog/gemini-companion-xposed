@@ -39,17 +39,28 @@ data class ProjectFolder(
     val items: List<ProjectChatItem> = emptyList(),
     val iconId: Int = 1,
     val icon: String = "",
+    val updatedAt: Long = 0L,
 )
 
 data class ProjectStoreState(
     val version: Int = 1,
     val sectionCollapsed: Boolean = false,
     val projects: List<ProjectFolder> = emptyList(),
+    val updatedAt: Long = 0L,
+    val deletedProjects: Map<String, Long> = emptyMap(),
 ) {
     fun toJsonString(indent: Int = 0): String {
         val root = JSONObject()
         root.put("version", version)
         root.put("sectionCollapsed", sectionCollapsed)
+        if (updatedAt > 0L) root.put("updatedAt", updatedAt)
+        if (deletedProjects.isNotEmpty()) {
+            val delObj = JSONObject()
+            for ((k, ts) in deletedProjects) {
+                if (k.isNotBlank() && ts > 0L) delObj.put(k, ts)
+            }
+            root.put("deletedProjects", delObj)
+        }
         val arr = JSONArray()
         for (p in projects) {
             val po = JSONObject()
@@ -59,6 +70,7 @@ data class ProjectStoreState(
             po.put("collapsed", p.collapsed)
             if (p.iconId != 1) po.put("iconId", p.iconId)
             if (p.icon.isNotBlank()) po.put("icon", p.icon)
+            if (p.updatedAt > 0L) po.put("updatedAt", p.updatedAt)
             val itemsArr = JSONArray()
             for (it in p.items) {
                 val io = JSONObject()
@@ -90,17 +102,28 @@ data class ProjectStoreState(
     fun createProject(name: String, color: String? = null, iconId: Int = 1, icon: String = ""): Pair<ProjectStoreState, ProjectFolder?> {
         val clean = name.trim().take(60)
         if (clean.isEmpty()) return this to null
+        val now = System.currentTimeMillis()
         val spec = ProjectIconCatalog.specFor(icon, iconId)
         val folder = ProjectFolder(
-            id = "proj_${System.currentTimeMillis().toString(36)}_${UUID.randomUUID().toString().take(4)}",
+            id = "proj_${now.toString(36)}_${UUID.randomUUID().toString().take(4)}",
             name = clean,
             color = ProjectPalette.pick(color, projects.size),
             collapsed = false,
             items = emptyList(),
             iconId = spec.fallbackGtanId.coerceIn(1, 19),
             icon = spec.key,
+            updatedAt = now,
         )
-        return copy(sectionCollapsed = false, projects = projects + folder) to folder
+        val nextDeleted = deletedProjects.toMutableMap().apply {
+            remove(folder.id)
+            remove(tombstoneNameKey(clean))
+        }
+        return copy(
+            sectionCollapsed = false,
+            projects = projects + folder,
+            updatedAt = now,
+            deletedProjects = nextDeleted,
+        ) to folder
     }
 
     fun updateProject(
@@ -111,27 +134,48 @@ data class ProjectStoreState(
         iconId: Int? = null,
         icon: String? = null,
     ): ProjectStoreState {
-        return copy(
-            projects = projects.map { p ->
-                if (p.id != projectId) p
-                else {
-                    val nextSpec = if (icon != null || iconId != null) {
-                        ProjectIconCatalog.specFor(icon ?: p.icon, iconId ?: p.iconId)
-                    } else null
-                    p.copy(
-                        name = name?.trim()?.take(60)?.takeIf { it.isNotEmpty() } ?: p.name,
-                        color = if (color != null) ProjectPalette.pick(color) else p.color,
-                        collapsed = collapsed ?: p.collapsed,
-                        iconId = nextSpec?.fallbackGtanId?.coerceIn(1, 19) ?: p.iconId,
-                        icon = nextSpec?.key ?: p.icon,
-                    )
+        val now = System.currentTimeMillis()
+        val metaChanged = name != null || color != null || iconId != null || icon != null
+        val nextDeleted = deletedProjects.toMutableMap()
+        val nextProjects = projects.map { p ->
+            if (p.id != projectId) p
+            else {
+                val nextSpec = if (icon != null || iconId != null) {
+                    ProjectIconCatalog.specFor(icon ?: p.icon, iconId ?: p.iconId)
+                } else null
+                val nextName = name?.trim()?.take(60)?.takeIf { it.isNotEmpty() } ?: p.name
+                if (metaChanged) {
+                    nextDeleted.remove(p.id)
+                    nextDeleted.remove(tombstoneNameKey(nextName))
                 }
+                p.copy(
+                    name = nextName,
+                    color = if (color != null) ProjectPalette.pick(color) else p.color,
+                    collapsed = collapsed ?: p.collapsed,
+                    iconId = nextSpec?.fallbackGtanId?.coerceIn(1, 19) ?: p.iconId,
+                    icon = nextSpec?.key ?: p.icon,
+                    updatedAt = if (metaChanged) now else p.updatedAt,
+                )
             }
+        }
+        return copy(
+            projects = nextProjects,
+            updatedAt = if (metaChanged) now else updatedAt,
+            deletedProjects = nextDeleted,
         )
     }
 
-    fun deleteProject(projectId: String): ProjectStoreState {
-        return copy(projects = projects.filterNot { it.id == projectId })
+    fun deleteProject(projectId: String, nowMs: Long = System.currentTimeMillis()): ProjectStoreState {
+        val target = projects.firstOrNull { it.id == projectId } ?: return this
+        val nextDeleted = deletedProjects.toMutableMap()
+        nextDeleted[target.id] = maxOf(nextDeleted[target.id] ?: 0L, nowMs)
+        val nameKey = tombstoneNameKey(target.name)
+        nextDeleted[nameKey] = maxOf(nextDeleted[nameKey] ?: 0L, nowMs)
+        return copy(
+            projects = projects.filterNot { it.id == projectId },
+            updatedAt = maxOf(updatedAt, nowMs),
+            deletedProjects = nextDeleted,
+        )
     }
 
     fun assignChat(projectId: String, convId: String?, title: String, nowMs: Long = System.currentTimeMillis()): ProjectStoreState {
@@ -175,9 +219,26 @@ data class ProjectStoreState(
     }
 
     fun mergeFrom(incoming: ProjectStoreState): ProjectStoreState {
-        val mutable = projects.toMutableList()
+        val mergedDeleted = LinkedHashMap<String, Long>(deletedProjects)
+        for ((k, ts) in incoming.deletedProjects) {
+            if (k.isNotBlank() && ts > 0L) {
+                mergedDeleted[k] = maxOf(mergedDeleted[k] ?: 0L, ts)
+            }
+        }
+
+        fun isDeleted(p: ProjectFolder): Boolean {
+            val delById = mergedDeleted[p.id] ?: 0L
+            val delByName = mergedDeleted[tombstoneNameKey(p.name)] ?: 0L
+            val delAt = maxOf(delById, delByName)
+            return delAt > 0L && delAt >= p.updatedAt
+        }
+
+        val mutable = projects.filterNot { isDeleted(it) }.toMutableList()
         for (inc in incoming.projects) {
-            val idx = mutable.indexOfFirst { it.name.equals(inc.name, ignoreCase = true) }
+            if (isDeleted(inc)) continue
+            val idx = mutable.indexOfFirst {
+                it.id == inc.id || it.name.equals(inc.name, ignoreCase = true)
+            }
             if (idx >= 0) {
                 val cur = mutable[idx]
                 val existingIds = cur.items.map { it.convId }.toMutableSet()
@@ -185,20 +246,30 @@ data class ProjectStoreState(
                 for (it in inc.items) {
                     if (existingIds.add(it.convId)) mergedItems.add(it)
                 }
+                val preferIncomingMeta = inc.updatedAt > cur.updatedAt
                 mutable[idx] = cur.copy(
+                    name = if (preferIncomingMeta) inc.name else cur.name,
+                    color = if (preferIncomingMeta) inc.color else cur.color,
                     items = mergedItems,
-                    icon = cur.icon.ifBlank { inc.icon },
-                    iconId = if (cur.iconId != 1) cur.iconId else inc.iconId,
+                    icon = if (preferIncomingMeta && inc.icon.isNotBlank()) inc.icon else cur.icon.ifBlank { inc.icon },
+                    iconId = if (preferIncomingMeta) inc.iconId else if (cur.iconId != 1) cur.iconId else inc.iconId,
+                    updatedAt = maxOf(cur.updatedAt, inc.updatedAt),
                 )
             } else {
                 mutable.add(inc)
             }
         }
-        return copy(projects = mutable)
+        return copy(
+            projects = mutable,
+            updatedAt = maxOf(updatedAt, incoming.updatedAt),
+            deletedProjects = mergedDeleted,
+        )
     }
 
     companion object {
         private val APP_PATH_RE = Regex("""/app/([A-Za-z0-9_-]+)""")
+
+        fun tombstoneNameKey(name: String): String = "name:${name.trim().lowercase(Locale.US)}"
 
         fun normalizeConvId(raw: String?): String {
             if (raw.isNullOrBlank()) return ""
@@ -215,7 +286,23 @@ data class ProjectStoreState(
             return try {
                 val obj = JSONObject(raw)
                 val secCollapsed = obj.optBoolean("sectionCollapsed", false)
-                val arr = obj.optJSONArray("projects") ?: return ProjectStoreState(sectionCollapsed = secCollapsed)
+                val storeUpdatedAt = obj.optLong("updatedAt", 0L).coerceAtLeast(0L)
+                val delMap = LinkedHashMap<String, Long>()
+                val delObj = obj.optJSONObject("deletedProjects")
+                if (delObj != null) {
+                    val keys = delObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()?.trim().orEmpty()
+                        val ts = delObj.optLong(k, 0L)
+                        if (k.isNotEmpty() && ts > 0L) delMap[k] = ts
+                    }
+                }
+                val arr = obj.optJSONArray("projects")
+                    ?: return ProjectStoreState(
+                        sectionCollapsed = secCollapsed,
+                        updatedAt = storeUpdatedAt,
+                        deletedProjects = delMap,
+                    )
                 val seenProjIds = mutableSetOf<String>()
                 val folders = mutableListOf<ProjectFolder>()
                 for (i in 0 until arr.length()) {
@@ -234,6 +321,7 @@ data class ProjectStoreState(
                     val spec = ProjectIconCatalog.specFor(rawIcon, rawIconId)
                     val icon = spec.key
                     val iconId = spec.fallbackGtanId.coerceIn(1, 19)
+                    val projUpdatedAt = po.optLong("updatedAt", 0L).coerceAtLeast(0L)
                     val itemsArr = po.optJSONArray("items")
                     val items = mutableListOf<ProjectChatItem>()
                     val seenConvs = mutableSetOf<String>()
@@ -248,9 +336,15 @@ data class ProjectStoreState(
                             items.add(ProjectChatItem(cid, href, title, addedAt))
                         }
                     }
-                    folders.add(ProjectFolder(id, name, color, collapsed, items, iconId, icon))
+                    folders.add(ProjectFolder(id, name, color, collapsed, items, iconId, icon, projUpdatedAt))
                 }
-                ProjectStoreState(version = 1, sectionCollapsed = secCollapsed, projects = folders)
+                ProjectStoreState(
+                    version = 1,
+                    sectionCollapsed = secCollapsed,
+                    projects = folders,
+                    updatedAt = storeUpdatedAt,
+                    deletedProjects = delMap,
+                )
             } catch (_: Throwable) {
                 ProjectStoreState()
             }
