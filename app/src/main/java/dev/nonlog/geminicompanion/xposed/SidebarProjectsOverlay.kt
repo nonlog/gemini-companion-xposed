@@ -127,6 +127,17 @@ class SidebarProjectsOverlay(
         openProjectChat("", title)
     }
 
+    fun removeChatFromProject(rawThreadId: String, rawTitle: String) {
+        val normId = ProjectStoreState.normalizeConvId(rawThreadId)
+        val cleanTitle = rawTitle.trim()
+        val cur = CompanionBridge.loadProjects(activity)
+        val assigned = cur.findProjectForChat(normId, cleanTitle) ?: return
+        val next = cur.removeChat(normId.ifEmpty { null }, cleanTitle)
+        CompanionBridge.saveProjects(activity, next)
+        notifyProjectsMutated(triggerSync = true)
+        Toast.makeText(activity, "Removed from ${assigned.name}", Toast.LENGTH_SHORT).show()
+    }
+
     fun showMoveChatToProjectSheet(rawThreadId: String, rawTitle: String) {
         val normId = ProjectStoreState.normalizeConvId(rawThreadId)
         val cleanTitle = rawTitle.trim().ifEmpty { "Selected conversation" }

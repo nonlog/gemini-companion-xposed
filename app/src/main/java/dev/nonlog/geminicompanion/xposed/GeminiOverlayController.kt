@@ -34,14 +34,13 @@ class GeminiOverlayController(
 
     private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
         val d = activePreDrawDrawer
-        if (!destroyed &&
-            !NativeRobinHooks.isSideNavHookActive &&
-            d != null &&
-            lastDrawerOpen == true &&
-            settings.enabled &&
-            settings.replaceNotebooks
-        ) {
-            projectsOverlay.syncScrollFrame(d, settings)
+        if (!destroyed && d != null && lastDrawerOpen == true && settings.enabled) {
+            if (settings.quotaCardEnabled) {
+                quotaOverlay.syncPreDrawFrame(d, settings)
+            }
+            if (!NativeRobinHooks.isSideNavHookActive && settings.replaceNotebooks) {
+                projectsOverlay.syncScrollFrame(d, settings)
+            }
         }
         true
     }
@@ -77,6 +76,11 @@ class GeminiOverlayController(
         NativeRobinHooks.onMoveThreadRequested = { rawThreadId, title ->
             if (!destroyed && !activity.isFinishing) {
                 projectsOverlay.showMoveChatToProjectSheet(rawThreadId, title)
+            }
+        }
+        NativeRobinHooks.onRemoveThreadFromProject = { rawThreadId, title ->
+            if (!destroyed && !activity.isFinishing) {
+                projectsOverlay.removeChatFromProject(rawThreadId, title)
             }
         }
         NativeRobinHooks.onUnindexedChatClicked = { title ->
@@ -147,10 +151,6 @@ class GeminiOverlayController(
     }
 
     private fun attachPreDrawListener(drawer: ViewGroup) {
-        if (NativeRobinHooks.isSideNavHookActive) {
-            detachPreDrawListener()
-            return
-        }
         if (activePreDrawDrawer === drawer) return
         detachPreDrawListener()
         activePreDrawDrawer = drawer

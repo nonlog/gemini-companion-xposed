@@ -37,9 +37,10 @@ import kotlin.math.roundToInt
 object NativeRobinHooks {
     private const val TAG = "GeminiCompanion"
     private const val MOVE_TO_PROJECT_BTN_ID = 2131430542
+    private const val REMOVE_FROM_PROJECT_BTN_ID = 2131430537
     private const val PROJECTS_TITLE_RES_ID = 2132088636
     private const val MOVE_TO_PROJECT_TEXT_RES_ID = 2132083504
-    private const val MOVE_TO_PROJECT_ICON_RES_ID = 2131232274
+    private const val MOVE_TO_PROJECT_ICON_RES_ID = 2131231573
     private const val REMOVE_FROM_PROJECT_TEXT_RES_ID = 2132083507
     private const val REMOVE_FROM_PROJECT_ICON_RES_ID = 2131232566
     private const val USAGE_LIMITS_VM_CLASS =
@@ -283,6 +284,15 @@ object NativeRobinHooks {
 
     @Volatile
     var onMoveThreadRequested: ((rawThreadId: String, title: String) -> Unit)? = null
+
+    @Volatile
+    var onRemoveThreadFromProject: ((rawThreadId: String, title: String) -> Unit)? = null
+
+    @Volatile
+    private var latestSheetRawId: String = ""
+
+    @Volatile
+    private var latestSheetCleanTitle: String = ""
 
     @Volatile
     var onUnindexedChatClicked: ((title: String) -> Unit)? = null
@@ -866,6 +876,46 @@ object NativeRobinHooks {
                     chain.proceed()
                 }
 
+            // 3b. Hook cktm.j(gtgl) -> Conversation long-press sheet opener (unwraps synthetic Project items & records target)
+            val cktmJ = cktmClass.declaredMethods.firstOrNull {
+                it.name == "j" && it.parameterCount == 1 && it.parameterTypes[0] == gtglClass
+            }?.apply { isAccessible = true }
+            if (cktmJ != null) {
+                module.hook(cktmJ)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val gtgl = chain.getArg(0)
+                        if (gtgl != null) {
+                            val rawE = (gtglFieldE.get(gtgl) as? String).orEmpty()
+                            val rawTitle = (gtglFieldF.get(gtgl) as? String).orEmpty()
+                            val realId = if (rawE.startsWith("gxu_item::")) {
+                                rawE.split("::").getOrNull(2).orEmpty()
+                            } else {
+                                rawE
+                            }
+                            val cleanTitle = rawTitle.trimStart('\u00A0', ' ').trim()
+                            latestSheetRawId = realId
+                            latestSheetCleanTitle = cleanTitle
+                            if (rawE.startsWith("gxu_item::")) {
+                                val target = syntheticChatTargets[rawE]
+                                val matched = target?.matchedGtgl
+                                    ?: knownThreadsByConvId[ProjectStoreState.normalizeConvId(realId)]?.gtgl
+                                    ?: knownThreadsByTitle[cleanTitle.lowercase(Locale.US)]?.gtgl
+                                if (matched != null) {
+                                    return@intercept chain.proceed(arrayOf(matched))
+                                }
+                                if (realId.isNotEmpty() && !realId.startsWith("title:")) {
+                                    val normId = ProjectStoreState.normalizeConvId(realId)
+                                    val fallbackId = if (normId.startsWith("c_")) normId else "$observedThreadIdPrefix$normId"
+                                    val fallbackGtgl = buildGtgl(null, fallbackId, cleanTitle)
+                                    return@intercept chain.proceed(arrayOf(fallbackGtgl))
+                                }
+                            }
+                        }
+                        chain.proceed()
+                    }
+            }
+
             // 4. Hook cktq.a(Object) -> Section collapse ($cid == 12) & Project folder long-press ($cid == 18)
             val cktqClass = Class.forName("cktq", false, cl)
             val cktqCidField = cktqClass.declaredFields.first { it.type == Int::class.javaPrimitiveType }.apply {
@@ -1182,12 +1232,8 @@ object NativeRobinHooks {
                             return@intercept hvudUnit
                         }
                         if (projectsActive && ckpgArg === ckpgRemove) {
-                            val ctx = appContext
-                            if (ctx != null) {
-                                val updated = CompanionBridge.loadProjects(ctx)
-                                    .removeChat(realId.ifEmpty { null }, cleanTitle)
-                                CompanionBridge.saveProjects(ctx, updated)
-                                notifyStateChanged(ctx)
+                            mainHandler.post {
+                                onRemoveThreadFromProject?.invoke(realId, cleanTitle)
                             }
                             return@intercept hvudUnit
                         }
@@ -1218,9 +1264,96 @@ object NativeRobinHooks {
 
             val ckppMethodG = ckppClass.getMethod("G")
             val ckppDismiss = ckppClass.getMethod("dismissAllowingStateLoss")
+            val ckpwFieldC = ckpwClass.getDeclaredField("c").apply { isAccessible = true }
             val ckpwFieldL = ckpwClass.getDeclaredField("l").apply { isAccessible = true }
             val gtglFieldE = gtglClass.getDeclaredField("e").apply { isAccessible = true }
             val gtglFieldF = gtglClass.getDeclaredField("f").apply { isAccessible = true }
+
+            fun setMaterialButtonIcon(btn: android.widget.Button, iconResId: Int, fallbackKey: String) {
+                if (iconResId != 0) {
+                    val intIconSetter = btn.javaClass.methods.firstOrNull { m ->
+                        (m.name == "x" || m.name == "setIconResource") &&
+                            m.parameterCount == 1 &&
+                            m.parameterTypes[0] == Int::class.javaPrimitiveType
+                    }
+                    if (intIconSetter != null && runCatching { intIconSetter.invoke(btn, iconResId); true }.getOrDefault(false)) {
+                        return
+                    }
+                }
+                val drawableSetter = btn.javaClass.methods.firstOrNull { m ->
+                    (m.name == "w" || m.name == "setIcon") &&
+                        m.parameterCount == 1 &&
+                        android.graphics.drawable.Drawable::class.java.isAssignableFrom(m.parameterTypes[0])
+                }
+                if (drawableSetter != null) {
+                    val dr = ProjectIconCatalog.createDrawable(btn.context, fallbackKey, sizeDp = 24f)
+                    if (dr != null) {
+                        runCatching { drawableSetter.invoke(btn, dr) }
+                    }
+                }
+            }
+
+            fun applyProjectActionsToSheet(frag: Any, ckpw: Any, rootView: View) {
+                val pair = ensureFreshCache() ?: return
+                if (!pair.first.enabled || !pair.first.projectsEnabled) return
+
+                val gtgl = ckpwFieldL.get(ckpw)
+                val rawE = if (gtgl != null) (gtglFieldE.get(gtgl) as? String).orEmpty() else ""
+                val rawTitle = if (gtgl != null) (gtglFieldF.get(gtgl) as? String).orEmpty() else ""
+                val parsedId = if (rawE.startsWith("gxu_item::")) {
+                    rawE.split("::").getOrNull(2).orEmpty()
+                } else {
+                    rawE
+                }
+                val parsedTitle = rawTitle.trimStart('\u00A0', ' ').trim()
+                val rawId = parsedId.ifEmpty { latestSheetRawId }
+                val title = parsedTitle.ifEmpty { latestSheetCleanTitle }
+                if (rawId.isEmpty() && title.isEmpty()) return
+
+                val ctx = rootView.context
+                val folderIconRes = ctx.resources.getIdentifier(
+                    "assistant_lumi_icons_folder_open_24",
+                    "drawable",
+                    ctx.packageName,
+                ).takeIf { it != 0 } ?: MOVE_TO_PROJECT_ICON_RES_ID
+                val removeIconRes = ctx.resources.getIdentifier(
+                    "assistant_lumi_icons_undo_24",
+                    "drawable",
+                    ctx.packageName,
+                )
+
+                val assigned = pair.second.findProjectForChat(rawId, title)
+
+                rootView.findViewById<android.widget.Button>(MOVE_TO_PROJECT_BTN_ID)?.let { moveBtn ->
+                    moveBtn.visibility = View.VISIBLE
+                    setMaterialButtonIcon(moveBtn, folderIconRes, "folder")
+                    moveBtn.text = "Add to project"
+                    moveBtn.setOnClickListener {
+                        runCatching { ckppDismiss.invoke(frag) }
+                        mainHandler.postDelayed({
+                            onMoveThreadRequested?.invoke(rawId, title)
+                        }, 80L)
+                    }
+                }
+
+                rootView.findViewById<android.widget.Button>(REMOVE_FROM_PROJECT_BTN_ID)?.let { removeBtn ->
+                    if (assigned != null) {
+                        removeBtn.visibility = View.VISIBLE
+                        if (removeIconRes != 0) {
+                            setMaterialButtonIcon(removeBtn, removeIconRes, "folder")
+                        }
+                        removeBtn.text = "Remove from ${assigned.name}"
+                        removeBtn.setOnClickListener {
+                            runCatching { ckppDismiss.invoke(frag) }
+                            mainHandler.post {
+                                onRemoveThreadFromProject?.invoke(rawId, title)
+                            }
+                        }
+                    } else {
+                        removeBtn.visibility = View.GONE
+                    }
+                }
+            }
 
             val onViewCreated = ckppClass.getMethod("onViewCreated", View::class.java, Bundle::class.java)
             module.hook(onViewCreated)
@@ -1229,40 +1362,60 @@ object NativeRobinHooks {
                     val res = chain.proceed()
                     val frag = chain.thisObject ?: return@intercept res
                     val rootView = chain.getArg(0) as? View ?: return@intercept res
+                    val ckpw = runCatching { ckppMethodG.invoke(frag) }.getOrNull() ?: return@intercept res
 
+                    runCatching { applyProjectActionsToSheet(frag, ckpw, rootView) }
                     rootView.post {
-                        runCatching {
-                            val pair = ensureFreshCache() ?: return@runCatching
-                            if (!pair.first.enabled || !pair.first.projectsEnabled) return@runCatching
-                            val ckpw = ckppMethodG.invoke(frag) ?: return@runCatching
-                            val gtgl = ckpwFieldL.get(ckpw) ?: return@runCatching
-                            val rawE = (gtglFieldE.get(gtgl) as? String).orEmpty()
-                            val rawTitle = (gtglFieldF.get(gtgl) as? String).orEmpty()
-                            val rawId = if (rawE.startsWith("gxu_item::")) {
-                                rawE.split("::").getOrNull(2).orEmpty()
-                            } else {
-                                rawE
-                            }
-                            val title = rawTitle.trimStart('\u00A0', ' ').trim()
-                            if (rawId.isEmpty() && title.isEmpty()) return@runCatching
-
-                            val moveBtn = rootView.findViewById<android.widget.Button>(MOVE_TO_PROJECT_BTN_ID)
-                                ?: return@runCatching
-                            val assigned = pair.second.findProjectForChat(rawId, title)
-                            moveBtn.visibility = View.VISIBLE
-                            moveBtn.text = if (assigned != null) "Add to project · ${assigned.name}" else "Add to project"
-                            moveBtn.setOnClickListener {
-                                runCatching { ckppDismiss.invoke(frag) }
-                                mainHandler.postDelayed({
-                                    onMoveThreadRequested?.invoke(rawId, title)
-                                }, 80L)
-                            }
+                        if (rootView.isAttachedToWindow) {
+                            runCatching { applyProjectActionsToSheet(frag, ckpw, rootView) }
                         }
                     }
+                    mainHandler.postDelayed({
+                        if (rootView.isAttachedToWindow) {
+                            runCatching { applyProjectActionsToSheet(frag, ckpw, rootView) }
+                        }
+                    }, 90L)
                     res
                 }
+
+            // Hook ckps.a(Object) — the async coroutine state collector inside ckpp.onViewCreated that
+            // otherwise overwrites 2131430542 back to "Add to notebook" (or GONE on Task threads) and hides 2131430537!
+            runCatching {
+                val ckpsClass = Class.forName("ckps", false, cl)
+                val ckpwFieldInCkps = ckpsClass.declaredFields.firstOrNull { it.type == ckpwClass }?.apply {
+                    isAccessible = true
+                }
+                val viewFieldInCkps = ckpsClass.declaredFields.firstOrNull {
+                    View::class.java.isAssignableFrom(it.type)
+                }?.apply { isAccessible = true }
+                val ckpsMethods = ckpsClass.declaredMethods.filter { m ->
+                    m.parameterCount == 1 && !m.isBridge && !m.isSynthetic
+                }
+                for (m in ckpsMethods) {
+                    m.isAccessible = true
+                    module.hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val res = chain.proceed()
+                            runCatching {
+                                val thisObj = chain.thisObject ?: return@runCatching
+                                val ckpw = ckpwFieldInCkps?.get(thisObj) ?: return@runCatching
+                                val rootView = viewFieldInCkps?.get(thisObj) as? View ?: return@runCatching
+                                val frag = ckpwFieldC.get(ckpw) ?: return@runCatching
+                                applyProjectActionsToSheet(frag, ckpw, rootView)
+                            }.onFailure { e ->
+                                xlog(Log.WARN, "ckps post-apply error: ${e.message}")
+                            }
+                            res
+                        }
+                }
+                xlog(Log.INFO, "Installed ckps async state collector hook (${ckpsMethods.size} methods)")
+            }.onFailure { t ->
+                xlog(Log.WARN, "ckps hook skipped: ${t.message}")
+            }
+
             threadSheetInstalled.set(true)
-            xlog(Log.INFO, "Installed native thread bottom-sheet 'Move to project' hook")
+            xlog(Log.INFO, "Installed native thread bottom-sheet 'Add to project / Remove' hooks")
         }.onFailure { t ->
             xlog(Log.WARN, "Thread sheet hook skipped: ${t.message}")
         }
@@ -1492,13 +1645,16 @@ object NativeRobinHooks {
                                 val isNewProvider = latestUsageLimitsProvider !== provider
                                 latestUsageLimitsProvider = provider
                                 if (isNewProvider) {
-                                    xlog(Log.INFO, "Captured Hilt UsageLimitsViewModel provider from xty.${mapMethod.name}()")
-                                    mainHandler.postDelayed({
-                                        val s = ensureFreshCache()?.first
-                                        if (s == null || (s.enabled && s.quotaCardEnabled)) {
-                                            triggerBackgroundQuotaRefresh(activity = null, force = true)
-                                        }
-                                    }, 950L)
+                                    val shouldSchedule = System.currentTimeMillis() - lastQuotaRefreshAtMs > 45_000L
+                                    if (shouldSchedule) {
+                                        xlog(Log.INFO, "Captured Hilt UsageLimitsViewModel provider from xty.${mapMethod.name}()")
+                                        mainHandler.postDelayed({
+                                            val s = ensureFreshCache()?.first
+                                            if (s == null || (s.enabled && s.quotaCardEnabled)) {
+                                                triggerBackgroundQuotaRefresh(activity = null, force = false)
+                                            }
+                                        }, 950L)
+                                    }
                                 }
                             }
                             mapRes
