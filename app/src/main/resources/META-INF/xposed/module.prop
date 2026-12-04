@@ -1,9 +1,9 @@
 id=dev.nonlog.geminicompanion
 name=Gemini Companion
-description=Native Compose Sidebar Projects, 5h/7d usage quota bar, WebDAV sync, and silent Chat-only Auto High for Gemini Android
+description=Native Compose Sidebar Projects, live 5h/7d usage quota bar, WebDAV sync, and silent Chat-only Auto Medium/High for Gemini Android
 author=nonlog
-version=0.3.0
-versionCode=300
+version=0.4.0
+versionCode=400
 minApiVersion=101
 targetApiVersion=101
 staticScope=true

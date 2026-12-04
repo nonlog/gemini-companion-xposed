@@ -113,6 +113,11 @@ class GeminiOverlayController(
         runCatching {
             activity.window?.decorView?.viewTreeObserver?.addOnGlobalLayoutListener(layoutListener)
         }
+        mainHandler.postDelayed({
+            if (!destroyed && !activity.isFinishing && settings.enabled && settings.quotaCardEnabled) {
+                NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = false)
+            }
+        }, 1800L)
         scheduleSync(delayMs = 260L)
     }
 
@@ -190,6 +195,9 @@ class GeminiOverlayController(
                 "GeminiCompanion",
                 "Drawer state changed: open=$drawerOpen nativeSideNav=${NativeRobinHooks.isSideNavHookActive} nodes=${drawerNodes.size}",
             )
+            if (drawerOpen && settings.quotaCardEnabled) {
+                NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = false)
+            }
         }
 
         if (drawer != null && drawerOpen) {

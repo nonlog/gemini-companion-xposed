@@ -51,4 +51,20 @@ class WebDavSyncTest {
         assertFalse(restored.webdavAutoSync)
         assertEquals(1733280000000L, restored.webdavLastSyncAt)
     }
+
+    @Test
+    fun companionSettings_autoThinkingLevelAndLegacyMigration() {
+        val med = CompanionSettings(autoThinkingLevel = CompanionSettings.LEVEL_MEDIUM)
+        val restoredMed = CompanionSettings.fromJsonString(med.toJsonString())
+        assertEquals(CompanionSettings.LEVEL_MEDIUM, restoredMed.normalizedThinkingLevel)
+        assertTrue(restoredMed.autoHighEnabled)
+
+        val legacyOff = CompanionSettings.fromJsonString("""{"autoHighEnabled":false}""")
+        assertEquals(CompanionSettings.LEVEL_OFF, legacyOff.normalizedThinkingLevel)
+        assertFalse(legacyOff.autoHighEnabled)
+
+        val legacyOn = CompanionSettings.fromJsonString("""{"autoHighEnabled":true}""")
+        assertEquals(CompanionSettings.LEVEL_HIGH, legacyOn.normalizedThinkingLevel)
+        assertTrue(legacyOn.autoHighEnabled)
+    }
 }

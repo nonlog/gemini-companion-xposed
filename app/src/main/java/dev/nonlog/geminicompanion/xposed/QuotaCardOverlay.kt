@@ -154,9 +154,9 @@ class QuotaCardOverlay(
         // Only inspect while drawer isn't mid-slide offscreen
         val slidesettled = kotlin.math.abs(drawerLeft) <= dp(8f)
 
-        // Google SideNav LazyColumn ends at drawerH - 64dp; static ckur footer sits in [drawerH - 64dp, drawerH - 16dp]
-        val footerZoneTop = drawerTop + drawerH - dp(72f)
-        val settingsNode = drawerNodes.firstOrNull {
+        // Google SideNav static ckur footer sits above gesture navigation bar insets (up to ~128dp from bottom)
+        val footerZoneTop = drawerTop + drawerH - dp(136f)
+        val settingsNode = drawerNodes.lastOrNull {
             it.bounds.top >= footerZoneTop && (
                 it.contentDesc.equals("Settings", ignoreCase = true) ||
                     it.text.equals("Settings", ignoreCase = true) ||
@@ -173,19 +173,22 @@ class QuotaCardOverlay(
             add("plus")
         }
 
-        val settingsLeft = settingsNode?.bounds?.left ?: (drawerLeft + drawerW - dp(52f))
+        val settingsLeft = settingsNode?.bounds?.left ?: (drawerLeft + drawerW - dp(56f))
+        val bandTop = settingsNode?.bounds?.top?.minus(dp(18f)) ?: footerZoneTop
+        val bandBottom = settingsNode?.bounds?.bottom?.plus(dp(18f)) ?: (drawerTop + drawerH)
 
-        // Match ONLY static footer profile labels ("Adam", "ULTRA") in the bottom footer Row
+        // Match ONLY static footer profile labels ("Adam", "ULTRA") in the same vertical footer row
         val profileNodes = drawerNodes.filter { n ->
             val txt = n.text.trim()
             txt.isNotEmpty() &&
-                n.bounds.top >= footerZoneTop &&
-                n.bounds.right < settingsLeft - dp(24f) &&
-                (knownProfileLabels.contains(txt.lowercase()) || (txt.length <= 14 && n.bounds.left in (drawerLeft + dp(68f))..(drawerLeft + dp(140f))))
+                n.bounds.top >= bandTop &&
+                n.bounds.bottom <= bandBottom &&
+                n.bounds.right < settingsLeft - dp(20f) &&
+                (knownProfileLabels.contains(txt.lowercase()) || (txt.length <= 16 && n.bounds.left in (drawerLeft + dp(56f))..(drawerLeft + dp(148f))))
         }
 
         val profileRight = profileNodes.maxOfOrNull { it.bounds.right }
-            ?: (drawerLeft + dp(138f))
+            ?: (drawerLeft + dp(136f))
 
         val profileCenterY = if (profileNodes.isNotEmpty()) {
             (profileNodes.minOf { it.bounds.top } + profileNodes.maxOf { it.bounds.bottom }) / 2
@@ -193,26 +196,45 @@ class QuotaCardOverlay(
             null
         }
 
-        val centerYScreen = settingsNode?.bounds?.centerY()
-            ?: profileCenterY
-            ?: (drawerTop + drawerH - dp(40f))
+        val centerYScreen = when {
+            settingsNode != null && profileCenterY != null -> {
+                // Both anchors found: average if close, otherwise trust the vertically-centered Settings gear icon
+                val gearCy = settingsNode.bounds.centerY()
+                if (kotlin.math.abs(gearCy - profileCenterY) <= dp(10f)) {
+                    (gearCy + profileCenterY) / 2
+                } else {
+                    gearCy
+                }
+            }
+            settingsNode != null -> settingsNode.bounds.centerY()
+            profileCenterY != null -> profileCenterY
+            else -> drawerTop + drawerH - dp(56f)
+        }
 
         badge.measure(
             View.MeasureSpec.makeMeasureSpec(drawerW, View.MeasureSpec.AT_MOST),
-            View.MeasureSpec.makeMeasureSpec(drawerH, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
         )
         val badgeW = badge.measuredWidth.coerceAtLeast(dp(106f))
-        val badgeH = badge.measuredHeight.coerceAtLeast(dp(34f))
+        val badgeH = badge.measuredHeight.coerceAtLeast(dp(30f))
 
-        val gapLeft = (profileRight - drawerLeft) + dp(14f)
-        val gapRight = (settingsLeft - drawerLeft) - dp(16f)
+        val gapLeft = (profileRight - drawerLeft) + dp(12f)
+        val gapRight = (settingsLeft - drawerLeft) - dp(12f)
         val availableGap = (gapRight - gapLeft).coerceAtLeast(badgeW)
         val targetLeft = (gapLeft + (availableGap - badgeW) / 2)
-            .coerceIn(dp(132f), (drawerW - badgeW - dp(64f)).coerceAtLeast(dp(132f)))
+            .coerceIn(dp(128f), (drawerW - badgeW - dp(56f)).coerceAtLeast(dp(128f)))
+        val minTop = (drawerH - dp(136f)).coerceAtLeast(0)
+        val maxTop = (drawerH - badgeH - dp(6f)).coerceAtLeast(minTop)
         val targetTop = (centerYScreen - drawerTop - badgeH / 2)
-            .coerceIn(drawerH - dp(68f), drawerH - badgeH - dp(16f))
+            .coerceIn(minTop, maxTop)
 
-        if (slideSettled(slidesettled, settingsNode != null || profileCenterY != null)) {
+        if (slideSettled(slidesettled, settingsNode != null)) {
+            if (lockedGeomKey != geomKey || lockedTopMargin != targetTop) {
+                android.util.Log.i(
+                    "GeminiCompanion",
+                    "Locked quota bar: left=$targetLeft top=$targetTop badgeH=$badgeH gearCy=${settingsNode?.bounds?.centerY()} profCy=$profileCenterY drawerTop=$drawerTop drawerH=$drawerH",
+                )
+            }
             lockedGeomKey = geomKey
             lockedMarginStart = targetLeft
             lockedTopMargin = targetTop
@@ -498,13 +520,18 @@ class QuotaCardOverlay(
                     marginEnd = dp(8f)
                 }
             }
+            val levelLabel = when (settings.normalizedThinkingLevel) {
+                CompanionSettings.LEVEL_HIGH -> "Auto: High"
+                CompanionSettings.LEVEL_MEDIUM -> "Auto: Medium"
+                else -> "Auto: OFF"
+            }
             val autoHighBtn = GeminiSheetHelper.makePillButton(
                 activity,
-                if (settings.autoHighEnabled) "Auto High: ON" else "Auto High: OFF",
+                levelLabel,
                 p,
                 tonal = settings.autoHighEnabled,
             ) {
-                val next = settings.copy(autoHighEnabled = !settings.autoHighEnabled)
+                val next = settings.copy(autoThinkingLevel = settings.nextAutoThinkingLevel())
                 CompanionBridge.saveSettings(activity, next)
                 onSettingsChanged(next)
                 sheet.dismiss()
@@ -517,15 +544,18 @@ class QuotaCardOverlay(
 
             val syncBtn = GeminiSheetHelper.makePillButton(
                 activity,
-                "Open Settings to sync live quota",
+                "Refresh quota now",
                 p,
                 primary = true,
             ) {
                 sheet.dismiss()
-                val settingsNode = lastDrawerNodes.firstOrNull {
-                    it.contentDesc.equals("Settings", ignoreCase = true) || it.text.equals("Settings", ignoreCase = true)
+                val triggered = NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = true)
+                if (!triggered) {
+                    val settingsNode = lastDrawerNodes.firstOrNull {
+                        it.contentDesc.equals("Settings", ignoreCase = true) || it.text.equals("Settings", ignoreCase = true)
+                    }
+                    settingsNode?.performClick()
                 }
-                settingsNode?.performClick()
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,

@@ -1,9 +1,12 @@
 package dev.nonlog.geminicompanion.ui
 
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -55,12 +58,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.nonlog.geminicompanion.model.CompanionSettings
 import dev.nonlog.geminicompanion.model.ProjectStoreState
 import dev.nonlog.geminicompanion.model.QuotaSnapshot
 import dev.nonlog.geminicompanion.storage.CompanionBridge
+import dev.nonlog.geminicompanion.storage.CompanionProvider
 import dev.nonlog.geminicompanion.storage.WebDavSyncClient
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -157,6 +162,30 @@ class SettingsActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private val localSyncReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == CompanionProvider.ACTION_LOCAL_UPDATED) {
+                refreshAll()
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val filter = IntentFilter(CompanionProvider.ACTION_LOCAL_UPDATED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(localSyncReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(localSyncReceiver, filter)
+        }
+    }
+
+    override fun onStop() {
+        runCatching { unregisterReceiver(localSyncReceiver) }
+        super.onStop()
     }
 
     override fun onResume() {
@@ -289,25 +318,31 @@ class SettingsActivity : ComponentActivity() {
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
                             text = "Gemini Companion",
-                            style = MaterialTheme.typography.headlineSmall,
+                            modifier = Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Medium,
                             color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Surface(
                             shape = RoundedCornerShape(99.dp),
                             color = MaterialTheme.colorScheme.primaryContainer,
                         ) {
                             Text(
-                                text = "v0.3.0",
+                                text = "v0.4.0",
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
@@ -351,11 +386,10 @@ class SettingsActivity : ComponentActivity() {
                     checked = settings.quotaCardEnabled,
                 ) { v -> updateSettings { it.copy(quotaCardEnabled = v) } }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                ToggleRow(
-                    title = "Auto High Thinking (Chat only)",
-                    desc = "Silently switch manual Chat models to High; skips Task & Auto",
-                    checked = settings.autoHighEnabled,
-                ) { v -> updateSettings { it.copy(autoHighEnabled = v) } }
+                AutoThinkingRow(
+                    selected = settings.normalizedThinkingLevel,
+                    onSelect = { lvl -> updateSettings { it.copy(autoThinkingLevel = lvl) } },
+                )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 ToggleRow(
                     title = "Show Remaining %",
@@ -555,6 +589,67 @@ class SettingsActivity : ComponentActivity() {
             }
 
             Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
+
+    @Composable
+    private fun AutoThinkingRow(selected: String, onSelect: (String) -> Unit) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    "Auto Thinking Level (Chat only)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    "Silently switch manual Chat models to Medium or High; skips Task & Auto",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val options = listOf(
+                    CompanionSettings.LEVEL_OFF to "Off",
+                    CompanionSettings.LEVEL_MEDIUM to "Medium",
+                    CompanionSettings.LEVEL_HIGH to "High",
+                )
+                for ((value, label) in options) {
+                    val active = selected == value
+                    Surface(
+                        onClick = { onSelect(value) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(99.dp),
+                        color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                        border = if (active) {
+                            BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+                        } else {
+                            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 

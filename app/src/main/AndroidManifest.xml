@@ -34,5 +34,13 @@
             android:name=".storage.CompanionProvider"
             android:authorities="dev.nonlog.geminicompanion.provider"
             android:exported="true" />
+
+        <receiver
+            android:name=".storage.CompanionSyncReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="dev.nonlog.geminicompanion.ACTION_SYNC_STATE" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

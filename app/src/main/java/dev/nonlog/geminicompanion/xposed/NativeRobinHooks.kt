@@ -1,5 +1,6 @@
 package dev.nonlog.geminicompanion.xposed
 
+import android.app.Activity
 import android.content.Context
 import android.os.Bundle
 import android.os.Handler
@@ -101,6 +102,70 @@ object NativeRobinHooks {
     private val syntheticChatTargets = ConcurrentHashMap<String, SyntheticChatTarget>()
     private val autoHighSwitchedScopes: MutableSet<String> = Collections.synchronizedSet(HashSet())
     private val originalCkuyMap: MutableMap<Any, Any> = Collections.synchronizedMap(WeakHashMap())
+    private val usageLimitsVmByActivity: MutableMap<Activity, Any> = Collections.synchronizedMap(WeakHashMap())
+
+    @Volatile
+    private var lastQuotaRefreshAtMs: Long = 0L
+
+    /**
+     * Fetches live 5h/7d quota directly via Gemini's Hilt-injected UsageLimitsViewModel.c(Context)
+     * in the background without ever opening Settings → Usage limits.
+     * The resulting `clfq` emission is automatically captured by [installQuotaHooks].
+     */
+    fun triggerBackgroundQuotaRefresh(activity: Activity, force: Boolean = false): Boolean {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastQuotaRefreshAtMs < 60_000L) return true
+        lastQuotaRefreshAtMs = now
+
+        return runCatching {
+            val cl = activity.classLoader ?: return false
+            val vmClass = Class.forName(
+                "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.usagelimits.UsageLimitsViewModel",
+                false,
+                cl,
+            )
+            val vm = usageLimitsVmByActivity[activity] ?: run {
+                val factory = activity.javaClass.getMethod("getDefaultViewModelProviderFactory").invoke(activity)
+                    ?: error("null ViewModelProvider.Factory")
+                val extras = runCatching {
+                    activity.javaClass.getMethod("getDefaultViewModelCreationExtras").invoke(activity)
+                }.getOrNull()
+
+                val vmBase = vmClass.superclass
+                val create2 = if (extras != null) {
+                    factory.javaClass.methods.firstOrNull { m ->
+                        m.parameterCount == 2 &&
+                            m.parameterTypes[0] == Class::class.java &&
+                            m.parameterTypes[1].isInstance(extras) &&
+                            (vmBase == null || vmBase.isAssignableFrom(m.returnType) || m.returnType == Any::class.java)
+                    }
+                } else {
+                    null
+                }
+                val create1 = factory.javaClass.methods.firstOrNull { m ->
+                    m.parameterCount == 1 &&
+                        m.parameterTypes[0] == Class::class.java &&
+                        (vmBase == null || vmBase.isAssignableFrom(m.returnType) || m.returnType == Any::class.java)
+                }
+
+                val created = when {
+                    create2 != null -> create2.invoke(factory, vmClass, extras)
+                    create1 != null -> create1.invoke(factory, vmClass)
+                    else -> error("No compatible create() on ${factory.javaClass.name}")
+                } ?: error("Factory returned null UsageLimitsViewModel")
+                usageLimitsVmByActivity[activity] = created
+                created
+            }
+
+            val fetchMethod = vmClass.getMethod("c", Context::class.java)
+            fetchMethod.invoke(vm, activity)
+            xlog(Log.INFO, "Triggered background UsageLimitsViewModel.c() refresh (force=$force)")
+            true
+        }.onFailure { t ->
+            xlog(Log.WARN, "Background quota refresh unavailable: ${t.javaClass.simpleName}: ${t.message}")
+            if (force) lastQuotaRefreshAtMs = 0L
+        }.getOrDefault(false)
+    }
 
     // Callbacks wired to the active Robin MainActivity controller
     @Volatile
@@ -451,8 +516,11 @@ object NativeRobinHooks {
                             } else {
                                 proj.name
                             }
+                            val isProjActive = activeConvId.isNotEmpty() && proj.items.any {
+                                ProjectStoreState.normalizeConvId(it.convId) == activeConvId
+                            }
                             val gtak = buildGtak("gxu_proj_${proj.id}", label, proj.iconId.coerceIn(1, 19))
-                            val folderItem = ckuvCtor.newInstance(false, gtak, 7, false)
+                            val folderItem = ckuvCtor.newInstance(isProjActive, gtak, 7, false)
                             projectChildren.add(folderItem)
 
                             if (!proj.collapsed) {
@@ -923,7 +991,8 @@ object NativeRobinHooks {
                     val bdnm = chain.proceed() ?: return@intercept null
                     runCatching {
                         val settings = ensureFreshCache()?.first ?: return@runCatching
-                        if (!settings.enabled || !settings.autoHighEnabled) return@runCatching
+                        val targetLevel = settings.normalizedThinkingLevel
+                        if (!settings.enabled || targetLevel == CompanionSettings.LEVEL_OFF) return@runCatching
                         if (!bdnmFieldI.getBoolean(bdnm)) return@runCatching
 
                         val thisBdnp = chain.thisObject ?: return@runCatching
@@ -941,28 +1010,37 @@ object NativeRobinHooks {
                         val options = bdsuFieldB.get(bdsu) as? List<Any?> ?: return@runCatching
                         if (options.isEmpty()) return@runCatching
 
-                        val highOpt = options.filterNotNull().firstOrNull { opt ->
+                        fun matchesTarget(title: String): Boolean {
+                            return when (targetLevel) {
+                                CompanionSettings.LEVEL_MEDIUM ->
+                                    title.equals("Medium", ignoreCase = true) ||
+                                        title == "中" ||
+                                        Regex("""^(?:medium|中)\b""", RegexOption.IGNORE_CASE).containsMatchIn(title)
+                                else ->
+                                    title.equals("High", ignoreCase = true) ||
+                                        title == "高" ||
+                                        Regex("""^(?:high|高)\b""", RegexOption.IGNORE_CASE).containsMatchIn(title)
+                            }
+                        }
+
+                        val targetOpt = options.filterNotNull().firstOrNull { opt ->
                             val disabled = bdstFieldH.getBoolean(opt)
                             val title = (bdstFieldC.get(opt) as? String)?.trim().orEmpty()
-                            !disabled && (
-                                title.equals("High", ignoreCase = true) ||
-                                    title == "高" ||
-                                    Regex("""^(?:high|高)\b""", RegexOption.IGNORE_CASE).containsMatchIn(title)
-                                )
+                            !disabled && matchesTarget(title)
                         } ?: return@runCatching
 
                         val selectedOpt = bdsuFieldA.get(bdsu)
                         val curId = if (selectedOpt != null) bdstFieldA.getInt(selectedOpt) else -1
                         val curTitle = if (selectedOpt != null) (bdstFieldC.get(selectedOpt) as? String)?.trim().orEmpty() else ""
-                        val highId = bdstFieldA.getInt(highOpt)
-                        val routingVariantId = (bdstFieldB.get(highOpt) as? String).orEmpty()
+                        val targetId = bdstFieldA.getInt(targetOpt)
+                        val routingVariantId = (bdstFieldB.get(targetOpt) as? String).orEmpty()
 
                         val modeVm = bdnpFieldG.get(thisBdnp) ?: return@runCatching
                         val chatCtrl = modeVmFieldP.get(modeVm)?.toString().orEmpty()
                         val modeCfgHash = bdnmFieldB.get(bdnm)?.hashCode() ?: 0
-                        val scopeKey = "${System.identityHashCode(modeVm)}::$chatCtrl::$modeCfgHash"
+                        val scopeKey = "${System.identityHashCode(modeVm)}::$chatCtrl::$modeCfgHash::$targetLevel"
 
-                        if (curId == highId || curTitle.equals("High", ignoreCase = true) || curTitle == "高") {
+                        if (curId == targetId || matchesTarget(curTitle)) {
                             autoHighSwitchedScopes.add(scopeKey)
                             return@runCatching
                         }
@@ -970,12 +1048,12 @@ object NativeRobinHooks {
                         if (autoHighSwitchedScopes.add(scopeKey)) {
                             mainHandler.post {
                                 runCatching {
-                                    val aoek = aoekCtor.newInstance(highId)
+                                    val aoek = aoekCtor.newInstance(targetId)
                                     val invoker = bcypCtor.newInstance(modeVm, 19)
                                     bcypInvoke.invoke(invoker, aoek, routingVariantId)
-                                    xlog(Log.INFO, "NativeAutoHigh: silently switched '$curTitle' -> 'High' ($scopeKey)")
+                                    xlog(Log.INFO, "NativeAutoThinking: silently switched '$curTitle' -> '$targetLevel' ($scopeKey)")
                                 }.onFailure { e ->
-                                    xlog(Log.WARN, "NativeAutoHigh invoke failed: ${e.message}")
+                                    xlog(Log.WARN, "NativeAutoThinking invoke failed: ${e.message}")
                                 }
                             }
                         }

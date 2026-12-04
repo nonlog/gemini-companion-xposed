@@ -45,7 +45,8 @@ class AutoHighController(
     }
 
     fun maybeEnsureHigh(decorView: View, settings: CompanionSettings, drawerVisible: Boolean) {
-        if (!settings.enabled || !settings.autoHighEnabled || drawerVisible || inFlight) return
+        val targetLevel = settings.normalizedThinkingLevel
+        if (!settings.enabled || targetLevel == CompanionSettings.LEVEL_OFF || drawerVisible || inFlight) return
         val now = System.currentTimeMillis()
         if (now - lastAttemptAt < 1800L) return
 
@@ -75,10 +76,21 @@ class AutoHighController(
             .trim()
             .ifBlank { modelNode.label.trim() }
 
+        val targetRegex = if (targetLevel == CompanionSettings.LEVEL_MEDIUM) {
+            Regex("""^(?:medium|中)(?:\b|\s|$)""", RegexOption.IGNORE_CASE)
+        } else {
+            Regex("""^(?:high|高)(?:\b|\s|$)""", RegexOption.IGNORE_CASE)
+        }
+        val alreadyRegex = if (targetLevel == CompanionSettings.LEVEL_MEDIUM) {
+            Regex("""\bmedium\b|中""")
+        } else {
+            Regex("""\bhigh\b|高""")
+        }
+
         val lower = combinedModelText.lowercase(Locale.US)
         if (lower.contains("auto") || lower.contains("自动")) return
-        if (Regex("""\bhigh\b|高""").containsMatchIn(lower)) {
-            doneScopes.add(combinedModelText)
+        if (alreadyRegex.containsMatchIn(lower)) {
+            doneScopes.add("$combinedModelText::$targetLevel")
             return
         }
 
@@ -89,7 +101,7 @@ class AutoHighController(
         if (mode == "task") return
 
         val modelBase = combinedModelText.replace(Regex("""\b(?:low|medium|high)\b""", RegexOption.IGNORE_CASE), "").trim()
-        val scopeKey = "chat::$modelBase"
+        val scopeKey = "chat::$modelBase::$targetLevel"
         if (doneScopes.contains(scopeKey)) return
         val tries = attempts[scopeKey] ?: 0
         if (tries >= 2) return
@@ -98,10 +110,10 @@ class AutoHighController(
         lastAttemptAt = now
         inFlight = true
 
-        Log.i("GeminiCompanion", "AutoHigh: opening model picker for '$combinedModelText' (mode=$mode)")
+        Log.i("GeminiCompanion", "AutoThinking: opening model picker for '$combinedModelText' -> $targetLevel (mode=$mode)")
         val opened = modelNode.performClick()
         if (!opened) {
-            Log.w("GeminiCompanion", "AutoHigh: performClick on modelNode failed")
+            Log.w("GeminiCompanion", "AutoThinking: performClick on modelNode failed")
             inFlight = false
             return
         }
@@ -110,14 +122,14 @@ class AutoHighController(
             try {
                 val popupRoots = UiNodeInspector.getAllRootViews().filter { it !== decorView && it.visibility == View.VISIBLE }
                 val popupNodes = popupRoots.flatMap { UiNodeInspector.collectNodes(it, maxNodes = 200) }
-                Log.i("GeminiCompanion", "AutoHigh: popupRoots=${popupRoots.size} nodes=${popupNodes.size}")
+                Log.i("GeminiCompanion", "AutoThinking: popupRoots=${popupRoots.size} nodes=${popupNodes.size}")
 
-                val directHigh = popupNodes.firstOrNull { n ->
-                    Regex("""^(?:high|高)(?:\b|\s|$)""", RegexOption.IGNORE_CASE).containsMatchIn(n.label.trim())
+                val directOpt = popupNodes.firstOrNull { n ->
+                    targetRegex.containsMatchIn(n.label.trim())
                 }
-                if (directHigh != null) {
-                    if (directHigh.performClick()) {
-                        Log.i("GeminiCompanion", "AutoHigh: selected direct High option '${directHigh.label}'")
+                if (directOpt != null) {
+                    if (directOpt.performClick()) {
+                        Log.i("GeminiCompanion", "AutoThinking: selected direct $targetLevel option '${directOpt.label}'")
                         doneScopes.add(scopeKey)
                     }
                     inFlight = false
@@ -134,11 +146,11 @@ class AutoHighController(
                         try {
                             val subRoots = UiNodeInspector.getAllRootViews().filter { it !== decorView && it.visibility == View.VISIBLE }
                             val subNodes = subRoots.flatMap { UiNodeInspector.collectNodes(it, maxNodes = 200) }
-                            val subHigh = subNodes.firstOrNull { n ->
-                                Regex("""^(?:high|高)(?:\b|\s|$)""", RegexOption.IGNORE_CASE).containsMatchIn(n.label.trim())
+                            val subOpt = subNodes.firstOrNull { n ->
+                                targetRegex.containsMatchIn(n.label.trim())
                             }
-                            if (subHigh != null && subHigh.performClick()) {
-                                Log.i("GeminiCompanion", "AutoHigh: selected sub-menu High option '${subHigh.label}'")
+                            if (subOpt != null && subOpt.performClick()) {
+                                Log.i("GeminiCompanion", "AutoThinking: selected sub-menu $targetLevel option '${subOpt.label}'")
                                 doneScopes.add(scopeKey)
                             }
                         } finally {
@@ -146,13 +158,13 @@ class AutoHighController(
                         }
                     }, 300L)
                 } else {
-                    Log.i("GeminiCompanion", "AutoHigh: no Thinking level option found in popup; dismissing")
+                    Log.i("GeminiCompanion", "AutoThinking: no Thinking level option found in popup; dismissing")
                     doneScopes.add(scopeKey)
                     dismissPopup()
                     inFlight = false
                 }
             } catch (t: Throwable) {
-                Log.w("GeminiCompanion", "AutoHigh error: ${t.message}")
+                Log.w("GeminiCompanion", "AutoThinking error: ${t.message}")
                 inFlight = false
             }
         }, 380L)

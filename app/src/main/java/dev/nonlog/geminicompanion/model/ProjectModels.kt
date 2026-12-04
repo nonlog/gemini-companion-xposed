@@ -38,6 +38,7 @@ data class ProjectFolder(
     val collapsed: Boolean = false,
     val items: List<ProjectChatItem> = emptyList(),
     val iconId: Int = 1,
+    val icon: String = "",
 )
 
 data class ProjectStoreState(
@@ -57,6 +58,7 @@ data class ProjectStoreState(
             po.put("color", p.color)
             po.put("collapsed", p.collapsed)
             if (p.iconId != 1) po.put("iconId", p.iconId)
+            if (p.icon.isNotBlank()) po.put("icon", p.icon)
             val itemsArr = JSONArray()
             for (it in p.items) {
                 val io = JSONObject()
@@ -168,7 +170,11 @@ data class ProjectStoreState(
                 for (it in inc.items) {
                     if (existingIds.add(it.convId)) mergedItems.add(it)
                 }
-                mutable[idx] = cur.copy(items = mergedItems)
+                mutable[idx] = cur.copy(
+                    items = mergedItems,
+                    icon = cur.icon.ifBlank { inc.icon },
+                    iconId = if (cur.iconId != 1) cur.iconId else inc.iconId,
+                )
             } else {
                 mutable.add(inc)
             }
@@ -208,7 +214,16 @@ data class ProjectStoreState(
                     }
                     val color = ProjectPalette.pick(po.optString("color", ""), i)
                     val collapsed = po.optBoolean("collapsed", false)
-                    val iconId = po.optInt("iconId", 1).coerceIn(1, 19)
+                    val icon = po.optString("icon", "").trim()
+                    val defaultIconId = when (icon.lowercase(Locale.US)) {
+                        "code", "terminal", "bolt" -> 12
+                        "science", "book", "lightbulb" -> 14
+                        "work", "desktop", "server", "dns" -> 4
+                        "payments" -> 6
+                        "star", "sparkle", "rocket" -> 19
+                        else -> 1
+                    }
+                    val iconId = po.optInt("iconId", defaultIconId).coerceIn(1, 19)
                     val itemsArr = po.optJSONArray("items")
                     val items = mutableListOf<ProjectChatItem>()
                     val seenConvs = mutableSetOf<String>()
@@ -223,7 +238,7 @@ data class ProjectStoreState(
                             items.add(ProjectChatItem(cid, href, title, addedAt))
                         }
                     }
-                    folders.add(ProjectFolder(id, name, color, collapsed, items, iconId))
+                    folders.add(ProjectFolder(id, name, color, collapsed, items, iconId, icon))
                 }
                 ProjectStoreState(version = 1, sectionCollapsed = secCollapsed, projects = folders)
             } catch (_: Throwable) {
