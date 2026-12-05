@@ -376,7 +376,8 @@ class SidebarProjectsOverlay(
                 val res = WebDavSyncClient.sync(settings, local)
                 if (res.ok && res.mergedState != null) {
                     CompanionBridge.saveProjects(activity, res.mergedState)
-                    val updatedSettings = settings.copy(webdavLastSyncAt = System.currentTimeMillis())
+                    val latestSettings = CompanionBridge.loadSettings(activity)
+                    val updatedSettings = latestSettings.copy(webdavLastSyncAt = System.currentTimeMillis())
                     CompanionBridge.saveSettings(activity, updatedSettings)
                     mainHandler.post {
                         NativeRobinHooks.notifyStateChanged(activity)

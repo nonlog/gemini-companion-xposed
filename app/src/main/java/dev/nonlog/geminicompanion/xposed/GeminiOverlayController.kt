@@ -1,6 +1,11 @@
 package dev.nonlog.geminicompanion.xposed
 
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.View
@@ -8,6 +13,7 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import dev.nonlog.geminicompanion.model.CompanionSettings
 import dev.nonlog.geminicompanion.storage.CompanionBridge
+import dev.nonlog.geminicompanion.storage.CompanionProvider
 
 class GeminiOverlayController(
     private val activity: Activity,
@@ -54,6 +60,20 @@ class GeminiOverlayController(
         syncPending = false
         if (!destroyed && !activity.isFinishing) {
             performSync()
+        }
+    }
+
+    private val settingsPushReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (destroyed || activity.isFinishing) return
+            if (intent?.action != CompanionProvider.ACTION_PUSH_SETTINGS) return
+            val json = intent.getStringExtra(CompanionProvider.EXTRA_JSON) ?: return
+            val ts = intent.getLongExtra(CompanionProvider.EXTRA_UPDATED_AT, System.currentTimeMillis())
+            if (CompanionBridge.applyPushedSettingsFromModule(activity, json, ts)) {
+                settings = CompanionSettings.fromJsonString(json)
+                NativeRobinHooks.notifyStateChanged(activity)
+                scheduleSync(delayMs = 40L)
+            }
         }
     }
 
@@ -121,6 +141,15 @@ class GeminiOverlayController(
             projectsOverlay.updateCurrentChatContext(convId = data, title = null)
         }
         runCatching {
+            val filter = IntentFilter(CompanionProvider.ACTION_PUSH_SETTINGS)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                activity.registerReceiver(settingsPushReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                activity.registerReceiver(settingsPushReceiver, filter)
+            }
+        }
+        runCatching {
             activity.window?.decorView?.viewTreeObserver?.addOnGlobalLayoutListener(layoutListener)
         }
         mainHandler.postDelayed({
@@ -149,6 +178,7 @@ class GeminiOverlayController(
         destroyed = true
         mainHandler.removeCallbacks(syncRunnable)
         detachPreDrawListener()
+        runCatching { activity.unregisterReceiver(settingsPushReceiver) }
         runCatching {
             activity.window?.decorView?.viewTreeObserver?.removeOnGlobalLayoutListener(layoutListener)
         }

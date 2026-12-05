@@ -45,7 +45,7 @@ class QuotaCardOverlay(
     // Its local (top, bottom, right) inside drawerContainer updates at true 120fps on the exact same
     // layout pass as the footer — zero 100ms Compose AccessibilityNodeProvider lag, zero screen-coordinate drift.
     private var avatarHostRef: java.lang.ref.WeakReference<View>? = null
-    private var lockedRestLeft: Int = -1
+    private var lockedOffsetFromAvatarRight: Int = -1
     private var cachedBadgeWidth: Int = 0
     private var cachedBadgeHeight: Int = 0
 
@@ -196,9 +196,22 @@ class QuotaCardOverlay(
      * footer avatar circle) inside `drawerContainer`. Its `(top, bottom, right)` in `AndroidViewsHandler`
      * matches `drawerContainer`'s local coordinate space 1:1 and updates synchronously on every layout frame.
      */
+    private fun isDescendantOf(child: View, ancestor: ViewGroup): Boolean {
+        var cur = child.parent
+        var guard = 0
+        while (cur != null && guard < 12) {
+            if (cur === ancestor) return true
+            cur = cur.parent
+            guard++
+        }
+        return false
+    }
+
     private fun findAvatarHostView(drawerContainer: ViewGroup): View? {
         avatarHostRef?.get()?.let { cached ->
-            if (cached.isAttachedToWindow) return cached
+            if (cached.isAttachedToWindow && cached.isShown && isDescendantOf(cached, drawerContainer)) {
+                return cached
+            }
         }
         val queue = ArrayDeque<View>()
         queue.add(drawerContainer)
@@ -220,6 +233,20 @@ class QuotaCardOverlay(
         return null
     }
 
+    private fun computeAvatarLocalRect(avatarHost: View, drawerContainer: ViewGroup): Rect {
+        var localLeft = avatarHost.left + avatarHost.translationX.toInt()
+        var localTop = avatarHost.top + avatarHost.translationY.toInt()
+        var p = avatarHost.parent as? View
+        var guard = 0
+        while (p != null && p !== drawerContainer && guard < 8) {
+            localLeft += p.left + p.translationX.toInt()
+            localTop += p.top + p.translationY.toInt()
+            p = p.parent as? View
+            guard++
+        }
+        return Rect(localLeft, localTop, localLeft + avatarHost.width, localTop + avatarHost.height)
+    }
+
     private fun applyFooterGeometryFromAvatarHost(
         badge: LinearLayout,
         drawerContainer: ViewGroup,
@@ -233,39 +260,30 @@ class QuotaCardOverlay(
         val avatarHost = findAvatarHostView(drawerContainer) ?: return false
         if (avatarHost.visibility != View.VISIBLE || avatarHost.height < dp(24f)) return false
 
-        // Compute avatarHost's exact local Y inside drawerContainer by walking up to drawerContainer
-        // (immune to drawerContainer.translationX and screen-coordinate animation lag).
-        var localTop = avatarHost.top + avatarHost.translationY.toInt()
-        var localRight = avatarHost.right + avatarHost.translationX.toInt()
-        var p = avatarHost.parent as? View
-        var guard = 0
-        while (p != null && p !== drawerContainer && guard < 8) {
-            localTop += p.top + p.translationY.toInt()
-            localRight += p.left + p.translationX.toInt()
-            p = p.parent as? View
-            guard++
-        }
-        val localBottom = localTop + avatarHost.height
+        val av = computeAvatarLocalRect(avatarHost, drawerContainer)
         // Only display when the footer is actually resting in the bottom zone (not lifted by an open IME)
-        if (localBottom < drawerH - dp(120f) || localTop < 0 || localTop >= drawerH) return false
+        if (av.bottom < drawerH - dp(120f) || av.top < 0 || av.top >= drawerH || av.right < dp(24f)) return false
 
         ensureBadgeMeasured(badge, drawerW)
         val badgeW = cachedBadgeWidth
         val badgeH = cachedBadgeHeight
 
-        val targetLeft = if (lockedRestLeft > 0) {
-            lockedRestLeft
+        val offsetX = if (lockedOffsetFromAvatarRight > 0) {
+            lockedOffsetFromAvatarRight
         } else {
-            val estProfileRight = localRight + dp(56f)
+            val estProfileRight = av.right + dp(56f)
             val estSettingsLeft = drawerW - dp(52f)
-            (estProfileRight + (estSettingsLeft - estProfileRight - badgeW) / 2)
+            val estLeft = (estProfileRight + (estSettingsLeft - estProfileRight - badgeW) / 2)
                 .coerceIn(dp(118f), (estSettingsLeft - badgeW - dp(8f)).coerceAtLeast(dp(118f)))
+            (estLeft - av.right).coerceAtLeast(dp(56f))
         }
-        val avatarCenterY = (localTop + localBottom) / 2
+        // Anchor BOTH X and Y directly to the live native avatarHost so even if Compose slides
+        // the inner sheet horizontally inside drawerContainer, badge tracks it 1:1 at 120fps!
+        val targetLeft = av.right + offsetX
+        if (targetLeft + badgeW > drawerW - dp(8f) || targetLeft < 0) return false
+        val avatarCenterY = (av.top + av.bottom) / 2
         val targetTop = (avatarCenterY - badgeH / 2).coerceIn(0, (drawerH - badgeH).coerceAtLeast(0))
 
-        // Anchor at (0, 0) once and position strictly via hardware translationX/translationY:
-        // zero requestLayout() inside OnPreDrawListener and zero 1-frame layout snap/drift.
         val lp = badge.layoutParams as? FrameLayout.LayoutParams
         if (lp == null || lp.gravity != (Gravity.TOP or Gravity.START) || lp.marginStart != 0 || lp.topMargin != 0) {
             badge.layoutParams = FrameLayout.LayoutParams(
@@ -351,7 +369,13 @@ class QuotaCardOverlay(
                     val centeredLeft = relProfileRight + (relSettingsLeft - relProfileRight - badgeW) / 2
                     val minLeft = (relProfileRight + dp(8f)).coerceAtLeast(dp(108f))
                     val maxLeft = (relSettingsLeft - badgeW - dp(8f)).coerceAtLeast(minLeft)
-                    lockedRestLeft = centeredLeft.coerceIn(minLeft, maxLeft)
+                    val calibratedLeft = centeredLeft.coerceIn(minLeft, maxLeft)
+                    findAvatarHostView(drawerContainer)?.let { avHost ->
+                        val av = computeAvatarLocalRect(avHost, drawerContainer)
+                        if (av.right > dp(24f) && calibratedLeft > av.right) {
+                            lockedOffsetFromAvatarRight = calibratedLeft - av.right
+                        }
+                    }
                 }
             }
         }

@@ -22,7 +22,7 @@ class CompanionProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         val ctx = context ?: return Bundle()
-        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = openModulePrefs(ctx)
         val out = Bundle()
 
         when (method) {
@@ -96,7 +96,18 @@ class CompanionProvider : ContentProvider() {
         val CONTENT_URI: Uri = Uri.parse("content://$AUTHORITY")
 
         const val ACTION_SYNC_STATE = "$MODULE_PACKAGE.ACTION_SYNC_STATE"
+        const val ACTION_PUSH_SETTINGS = "$MODULE_PACKAGE.ACTION_PUSH_SETTINGS"
         const val ACTION_LOCAL_UPDATED = "$MODULE_PACKAGE.ACTION_LOCAL_UPDATED"
+        const val GOOGLE_APP_PACKAGE = "com.google.android.googlequicksearchbox"
+
+        @Suppress("DEPRECATION")
+        fun openModulePrefs(context: Context): android.content.SharedPreferences {
+            return runCatching {
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_WORLD_READABLE)
+            }.getOrElse {
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            }
+        }
         const val EXTRA_KIND = "kind"
         const val EXTRA_JSON = "json"
         const val EXTRA_UPDATED_AT = "updated_at"
@@ -143,7 +154,7 @@ class CompanionSyncReceiver : BroadcastReceiver() {
         if (intent?.action != CompanionProvider.ACTION_SYNC_STATE) return
         val kind = intent.getStringExtra(CompanionProvider.EXTRA_KIND) ?: return
         val incomingTs = intent.getLongExtra(CompanionProvider.EXTRA_UPDATED_AT, System.currentTimeMillis())
-        val prefs = context.getSharedPreferences(CompanionProvider.PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = CompanionProvider.openModulePrefs(context)
         var changed = false
 
         when (kind) {
@@ -311,6 +322,23 @@ object CompanionBridge {
     fun saveSettings(context: Context, settings: CompanionSettings) {
         val json = settings.toJsonString()
         val now = System.currentTimeMillis()
+        if (context.packageName == CompanionProvider.MODULE_PACKAGE) {
+            CompanionProvider.openModulePrefs(context)
+                .edit()
+                .putString(CompanionProvider.PREF_SETTINGS, json)
+                .putLong(CompanionProvider.PREF_SETTINGS_AT, now)
+                .commit()
+            // Also push live to any already-running Google App process so toggles apply immediately
+            runCatching {
+                val push = Intent(CompanionProvider.ACTION_PUSH_SETTINGS).apply {
+                    setPackage(CompanionProvider.GOOGLE_APP_PACKAGE)
+                    putExtra(CompanionProvider.EXTRA_JSON, json)
+                    putExtra(CompanionProvider.EXTRA_UPDATED_AT, now)
+                }
+                context.sendBroadcast(push)
+            }
+            return
+        }
         context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString("settings", json)
@@ -321,6 +349,17 @@ object CompanionBridge {
         if (!ok) {
             broadcastStateToModule(context, CompanionProvider.KIND_SETTINGS, json = json, updatedAt = now)
         }
+    }
+
+    fun applyPushedSettingsFromModule(context: Context, json: String, updatedAt: Long): Boolean {
+        val localPrefs = context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
+        val curTs = localPrefs.getLong("settings_at", 0L)
+        if (updatedAt < curTs) return false
+        localPrefs.edit()
+            .putString("settings", json)
+            .putLong("settings_at", updatedAt)
+            .apply()
+        return true
     }
 
     fun loadProjects(context: Context): ProjectStoreState {
