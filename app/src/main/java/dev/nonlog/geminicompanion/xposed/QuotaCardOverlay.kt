@@ -46,6 +46,7 @@ class QuotaCardOverlay(
     // layout pass as the footer — zero 100ms Compose AccessibilityNodeProvider lag, zero screen-coordinate drift.
     private var avatarHostRef: java.lang.ref.WeakReference<View>? = null
     private var lockedOffsetFromAvatarRight: Int = -1
+    private var lockedForDrawerWidth: Int = -1
     private var cachedBadgeWidth: Int = 0
     private var cachedBadgeHeight: Int = 0
 
@@ -319,61 +320,74 @@ class QuotaCardOverlay(
         if (drawerContainer.visibility != View.VISIBLE) return false
         if (isImeVisible(drawerContainer)) return false
 
-        // Only calibrate horizontal centering when drawerContainer is completely at rest (not mid-swipe!)
-        if (kotlin.math.abs(drawerContainer.translationX) < 1f) {
+        // Only calibrate horizontal centering ONCE per drawer width when drawerContainer is 100%
+        // at rest AND unscaled (OverlappingDrawerLayout animates scaleX/scaleY ~0.92 -> 1.0 during
+        // swipe open/close; calibrating while scaleX < 1.0 corrupts lockedOffsetFromAvatarRight with
+        // scaled getBoundsInScreen() coords and causes a 16-22px horizontal snap 180ms after swipe!).
+        val containerAtRest =
+            kotlin.math.abs(drawerContainer.translationX) < 1f &&
+            kotlin.math.abs(drawerContainer.translationY) < 1f &&
+            kotlin.math.abs(drawerContainer.scaleX - 1f) < 0.002f &&
+            kotlin.math.abs(drawerContainer.scaleY - 1f) < 0.002f
+        val needsCalibration = lockedOffsetFromAvatarRight <= 0 || lockedForDrawerWidth != drawerW
+
+        if (containerAtRest && needsCalibration) {
             val containerLoc = IntArray(2)
             drawerContainer.getLocationOnScreen(containerLoc)
             val drawerLeft = containerLoc[0]
             val drawerTop = containerLoc[1]
-            val footerZoneTop = drawerTop + drawerH - dp(108f)
+            if (kotlin.math.abs(drawerLeft) <= 2) {
+                val footerZoneTop = drawerTop + drawerH - dp(108f)
 
-            val settingsNode = drawerNodes.lastOrNull {
-                it.bounds.top >= footerZoneTop &&
-                    it.bounds.right > drawerLeft + dp(180f) &&
-                    (it.contentDesc.equals("Settings", ignoreCase = true) ||
-                        it.text.equals("Settings", ignoreCase = true) ||
-                        it.contentDesc.contains("设置"))
-            }
-            if (settingsNode != null) {
-                ensureBadgeMeasured(badge, drawerW)
-                val badgeW = cachedBadgeWidth
-                val gearCenterY = settingsNode.bounds.centerY()
-                val settingsLeft = settingsNode.bounds.left
-                val settingsRight = settingsNode.bounds.right
+                val settingsNode = drawerNodes.lastOrNull {
+                    it.bounds.top >= footerZoneTop &&
+                        it.bounds.right > drawerLeft + dp(180f) &&
+                        (it.contentDesc.equals("Settings", ignoreCase = true) ||
+                            it.text.equals("Settings", ignoreCase = true) ||
+                            it.contentDesc.contains("设置"))
+                }
+                if (settingsNode != null) {
+                    ensureBadgeMeasured(badge, drawerW)
+                    val badgeW = cachedBadgeWidth
+                    val gearCenterY = settingsNode.bounds.centerY()
+                    val settingsLeft = settingsNode.bounds.left
+                    val settingsRight = settingsNode.bounds.right
 
-                val acctName = NativeRobinHooks.footerAccountName
-                val tierLbl = NativeRobinHooks.footerTierLabel
-                val knownProfileLabels = buildSet {
-                    if (acctName.isNotBlank()) add(acctName.lowercase())
-                    if (tierLbl.isNotBlank()) add(tierLbl.lowercase())
-                    add("ultra")
-                    add("advanced")
-                    add("pro")
-                    add("plus")
-                }
-                val profileNodes = drawerNodes.filter { n ->
-                    val txt = n.text.trim()
-                    txt.isNotEmpty() &&
-                        knownProfileLabels.contains(txt.lowercase()) &&
-                        kotlin.math.abs(n.bounds.centerY() - gearCenterY) <= dp(24f) &&
-                        n.bounds.right < settingsLeft - dp(80f)
-                }
-                val minProfileLeft = profileNodes.minOfOrNull { it.bounds.left } ?: -1
-                if (profileNodes.isNotEmpty() &&
-                    minProfileLeft >= drawerLeft + dp(54f) &&
-                    (settingsRight - drawerLeft) >= (drawerW * 0.85f).toInt()
-                ) {
-                    val profileRight = profileNodes.maxOf { it.bounds.right }
-                    val relProfileRight = profileRight - drawerLeft
-                    val relSettingsLeft = settingsLeft - drawerLeft
-                    val centeredLeft = relProfileRight + (relSettingsLeft - relProfileRight - badgeW) / 2
-                    val minLeft = (relProfileRight + dp(8f)).coerceAtLeast(dp(108f))
-                    val maxLeft = (relSettingsLeft - badgeW - dp(8f)).coerceAtLeast(minLeft)
-                    val calibratedLeft = centeredLeft.coerceIn(minLeft, maxLeft)
-                    findAvatarHostView(drawerContainer)?.let { avHost ->
-                        val av = computeAvatarLocalRect(avHost, drawerContainer)
-                        if (av.right > dp(24f) && calibratedLeft > av.right) {
-                            lockedOffsetFromAvatarRight = calibratedLeft - av.right
+                    val acctName = NativeRobinHooks.footerAccountName
+                    val tierLbl = NativeRobinHooks.footerTierLabel
+                    val knownProfileLabels = buildSet {
+                        if (acctName.isNotBlank()) add(acctName.lowercase())
+                        if (tierLbl.isNotBlank()) add(tierLbl.lowercase())
+                        add("ultra")
+                        add("advanced")
+                        add("pro")
+                        add("plus")
+                    }
+                    val profileNodes = drawerNodes.filter { n ->
+                        val txt = n.text.trim()
+                        txt.isNotEmpty() &&
+                            knownProfileLabels.contains(txt.lowercase()) &&
+                            kotlin.math.abs(n.bounds.centerY() - gearCenterY) <= dp(24f) &&
+                            n.bounds.right < settingsLeft - dp(80f)
+                    }
+                    val minProfileLeft = profileNodes.minOfOrNull { it.bounds.left } ?: -1
+                    if (profileNodes.isNotEmpty() &&
+                        minProfileLeft >= drawerLeft + dp(54f) &&
+                        (settingsRight - drawerLeft) >= (drawerW * 0.88f).toInt()
+                    ) {
+                        val profileRight = profileNodes.maxOf { it.bounds.right }
+                        val relProfileRight = profileRight - drawerLeft
+                        val relSettingsLeft = settingsLeft - drawerLeft
+                        val centeredLeft = relProfileRight + (relSettingsLeft - relProfileRight - badgeW) / 2
+                        val minLeft = (relProfileRight + dp(8f)).coerceAtLeast(dp(108f))
+                        val maxLeft = (relSettingsLeft - badgeW - dp(8f)).coerceAtLeast(minLeft)
+                        val calibratedLeft = centeredLeft.coerceIn(minLeft, maxLeft)
+                        findAvatarHostView(drawerContainer)?.let { avHost ->
+                            val av = computeAvatarLocalRect(avHost, drawerContainer)
+                            if (av.right > dp(24f) && calibratedLeft > av.right) {
+                                lockedOffsetFromAvatarRight = calibratedLeft - av.right
+                                lockedForDrawerWidth = drawerW
+                            }
                         }
                     }
                 }
