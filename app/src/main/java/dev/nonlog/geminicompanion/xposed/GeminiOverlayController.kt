@@ -35,11 +35,11 @@ class GeminiOverlayController(
 
     private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
         val d = activePreDrawDrawer
-        if (!destroyed && d != null && lastDrawerOpen == true && settings.enabled) {
+        if (!destroyed && d != null && settings.enabled) {
             if (settings.quotaCardEnabled) {
                 quotaOverlay.syncPreDrawFrame(d, settings)
             }
-            if (!NativeRobinHooks.isSideNavHookActive && settings.replaceNotebooks) {
+            if (lastDrawerOpen == true && !NativeRobinHooks.isSideNavHookActive && settings.replaceNotebooks) {
                 projectsOverlay.syncScrollFrame(d, settings)
             }
         }
@@ -223,12 +223,14 @@ class GeminiOverlayController(
             }
         }
 
-        if (drawer != null && drawerOpen) {
+        if (drawer != null) {
             attachPreDrawListener(drawer)
+        }
+        if (drawer != null && drawerOpen) {
             quotaOverlay.attachOrUpdate(drawer, drawerNodes, settings, drawerVisible = true)
             projectsOverlay.attachOrUpdate(drawer, drawerNodes, settings, drawerVisible = true)
         } else {
-            detachPreDrawListener()
+            if (drawer == null) detachPreDrawListener()
             quotaOverlay.hide()
             projectsOverlay.hide()
 

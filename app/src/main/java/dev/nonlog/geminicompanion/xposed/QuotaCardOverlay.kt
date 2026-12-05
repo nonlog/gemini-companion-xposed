@@ -41,18 +41,13 @@ class QuotaCardOverlay(
     private var latestQuota: QuotaSnapshot? = null
     private var lastDrawerNodes: List<UiNodeSnapshot> = emptyList()
 
-    // Direct Compose AccessibilityNodeProvider handle for 120fps slide-locked & inset-live footer tracking
-    private var settingsProvider: AccessibilityNodeProvider? = null
-    private var settingsVirtualId: Int = AccessibilityNodeProvider.HOST_VIEW_ID
-    private var lockedOffsetFromSettingsRight: Int = -1
-    private var lockedRestSettingsRight: Int = -1
+    // Direct native AndroidView (SelectedAccountDisc host) reference inside Compose's AndroidViewsHandler.
+    // Its local (top, bottom, right) inside drawerContainer updates at true 120fps on the exact same
+    // layout pass as the footer — zero 100ms Compose AccessibilityNodeProvider lag, zero screen-coordinate drift.
+    private var avatarHostRef: java.lang.ref.WeakReference<View>? = null
     private var lockedRestLeft: Int = -1
     private var cachedBadgeWidth: Int = 0
     private var cachedBadgeHeight: Int = 0
-    private var cachedContentPaneRef: java.lang.ref.WeakReference<View>? = null
-    private var lastSettledBounds = Rect()
-    private var lastSettledContentX: Float = Float.NaN
-    private var settledFrameCount: Int = 0
 
     fun loadInitial() {
         val cached = CompanionBridge.loadQuota(activity)
@@ -121,12 +116,12 @@ class QuotaCardOverlay(
     }
 
     /**
-     * Ultra-lightweight (<0.04ms) per-frame tracker invoked from decorView's OnPreDrawListener
-     * while the sidebar is open. Verifies Settings node identity, checks the real main content
-     * pane (`assistant_robin_side_nav_host_content_container`) position directly (immune to
-     * obfuscated DrawerLayout class names), positions via hardware translationX/translationY
-     * (zero setLayoutParams inside onPreDraw), and requires 2 consecutive settled frames before
-     * revealing so opening a conversation + swiping the sidebar never drifts or jumps.
+     * True 120fps per-frame tracker invoked from decorView's OnPreDrawListener while the sidebar is open.
+     * Anchors strictly to the live native Android `SelectedAccountDisc` host view (`avatarHost`) inside
+     * Compose's `AndroidViewsHandler` using local layout coordinates — ZERO `AccessibilityNodeProvider`
+     * polling (which Compose throttles by ~100ms) and ZERO `getBoundsInScreen` math.
+     * Because `badge` is a direct child of `drawerContainer`, Android's RenderThread moves it 1:1 with
+     * `drawerContainer.translationX` during every swipe frame with mathematically zero drift.
      */
     fun syncPreDrawFrame(drawerContainer: ViewGroup, settings: CompanionSettings) {
         val badge = badgeContainer ?: return
@@ -134,50 +129,19 @@ class QuotaCardOverlay(
             hideBadgeSilently(badge, gone = true)
             return
         }
-        val provider = settingsProvider ?: return
-        if (settingsVirtualId == AccessibilityNodeProvider.HOST_VIEW_ID) return
-        if (isImeVisible(drawerContainer)) {
-            hideBadgeSilently(badge, gone = false)
-            return
-        }
-        val info = runCatching { provider.createAccessibilityNodeInfo(settingsVirtualId) }.getOrNull() ?: run {
-            hideBadgeSilently(badge, gone = false)
-            return
-        }
-        // Guard against Compose recycling virtualNodeId after opening a conversation
-        val cd = info.contentDescription?.toString().orEmpty()
-        val txt = info.text?.toString().orEmpty()
-        val isStillSettings = cd.equals("Settings", ignoreCase = true) ||
-            txt.equals("Settings", ignoreCase = true) ||
-            cd.contains("设置") ||
-            txt.contains("设置")
-        if (!isStillSettings) {
-            settingsVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID
-            hideBadgeSilently(badge, gone = false)
-            return
-        }
-
-        val r = Rect()
-        runCatching { info.getBoundsInScreen(r) }
-        val ok = applyFooterGeometryFromSettingsBounds(badge, drawerContainer, r, requireSettled = true)
+        val ok = applyFooterGeometryFromAvatarHost(badge, drawerContainer)
         if (!ok) {
-            hideBadgeSilently(badge, gone = false, resetSettled = false)
+            hideBadgeSilently(badge, gone = false)
         } else {
             revealBadgeCleanly(badge)
         }
     }
 
     fun hide() {
-        settledFrameCount = 0
-        lastSettledBounds.setEmpty()
-        lastSettledContentX = Float.NaN
         badgeContainer?.let { hideBadgeSilently(it, gone = true) }
     }
 
-    private fun hideBadgeSilently(badge: LinearLayout, gone: Boolean, resetSettled: Boolean = true) {
-        if (resetSettled) {
-            settledFrameCount = 0
-        }
+    private fun hideBadgeSilently(badge: LinearLayout, gone: Boolean) {
         val targetVis = if (gone) View.GONE else View.INVISIBLE
         if (badge.visibility != targetVis) {
             badge.visibility = targetVis
@@ -227,108 +191,78 @@ class QuotaCardOverlay(
         }
     }
 
-    private fun findMainContentPane(drawerContainer: ViewGroup): View? {
-        cachedContentPaneRef?.get()?.let { cached ->
+    /**
+     * Locates the native Compose `AndroidViewHolder` wrapping `SelectedAccountDisc` (the user's
+     * footer avatar circle) inside `drawerContainer`. Its `(top, bottom, right)` in `AndroidViewsHandler`
+     * matches `drawerContainer`'s local coordinate space 1:1 and updates synchronously on every layout frame.
+     */
+    private fun findAvatarHostView(drawerContainer: ViewGroup): View? {
+        avatarHostRef?.get()?.let { cached ->
             if (cached.isAttachedToWindow) return cached
         }
-        val decor = activity.window?.decorView
-        val found = if (decor != null) {
-            UiNodeInspector.findViewByResourceName(decor, "assistant_robin_side_nav_host_content_container")
-        } else {
-            null
-        }
-        if (found != null) {
-            cachedContentPaneRef = java.lang.ref.WeakReference(found)
-            return found
-        }
-        // Fallback: largest visible sibling under the overlapping drawer host
-        val parent = drawerContainer.parent as? ViewGroup ?: return null
-        for (i in 0 until parent.childCount) {
-            val sibling = parent.getChildAt(i)
-            if (sibling !== drawerContainer && sibling.visibility == View.VISIBLE && sibling.width >= drawerContainer.width / 2) {
-                cachedContentPaneRef = java.lang.ref.WeakReference(sibling)
-                return sibling
+        val queue = ArrayDeque<View>()
+        queue.add(drawerContainer)
+        while (queue.isNotEmpty()) {
+            val v = queue.removeFirst()
+            if (v === badgeContainer) continue
+            val name = v.javaClass.name
+            if (name.endsWith("SelectedAccountDisc") || name.contains("SelectedAccountDisc")) {
+                val host = (v.parent as? View)?.takeIf { it !== drawerContainer } ?: v
+                avatarHostRef = java.lang.ref.WeakReference(host)
+                return host
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    queue.add(v.getChildAt(i))
+                }
             }
         }
         return null
     }
 
-    private fun isDrawerOverlappedByMainPane(
-        drawerContainer: ViewGroup,
-        drawerW: Int,
-        minClearX: Float = drawerW * 0.82f,
-    ): Boolean {
-        val contentPane = findMainContentPane(drawerContainer) ?: return false
-        if (contentPane.visibility != View.VISIBLE || contentPane.width < drawerW / 2) return false
-        // In Gemini's OverlappingDrawerLayout, the open drawer leaves a sliver of contentPane at the right edge
-        // (~88-96% of screen width). Only treat as overlapped when contentPane covers the Settings/quota zone.
-        return contentPane.x < minClearX
-    }
-
-    private fun applyFooterGeometryFromSettingsBounds(
+    private fun applyFooterGeometryFromAvatarHost(
         badge: LinearLayout,
         drawerContainer: ViewGroup,
-        settingsBounds: Rect,
-        requireSettled: Boolean = false,
     ): Boolean {
         val drawerH = drawerContainer.height
         val drawerW = drawerContainer.width
         if (drawerH <= 0 || drawerW <= 0) return false
-        val containerLoc = IntArray(2)
-        drawerContainer.getLocationOnScreen(containerLoc)
-        val drawerLeft = containerLoc[0]
-        val drawerTop = containerLoc[1]
+        if (drawerContainer.visibility != View.VISIBLE) return false
+        if (isImeVisible(drawerContainer)) return false
 
-        // Hide immediately if Settings gear is clipped or slid off-screen during a swipe gesture
-        if (settingsBounds.width() < dp(20f) || settingsBounds.height() < dp(20f)) {
-            settledFrameCount = 0
-            return false
-        }
-        val relSettingsRight = settingsBounds.right - drawerLeft
-        if (relSettingsRight < (drawerW * 0.85f).toInt()) {
-            settledFrameCount = 0
-            return false
-        }
+        val avatarHost = findAvatarHostView(drawerContainer) ?: return false
+        if (avatarHost.visibility != View.VISIBLE || avatarHost.height < dp(24f)) return false
 
-        val footerZoneTop = drawerTop + drawerH - dp(108f)
-        if (settingsBounds.top < footerZoneTop) {
-            settledFrameCount = 0
-            return false
+        // Compute avatarHost's exact local Y inside drawerContainer by walking up to drawerContainer
+        // (immune to drawerContainer.translationX and screen-coordinate animation lag).
+        var localTop = avatarHost.top + avatarHost.translationY.toInt()
+        var localRight = avatarHost.right + avatarHost.translationX.toInt()
+        var p = avatarHost.parent as? View
+        var guard = 0
+        while (p != null && p !== drawerContainer && guard < 8) {
+            localTop += p.top + p.translationY.toInt()
+            localRight += p.left + p.translationX.toInt()
+            p = p.parent as? View
+            guard++
         }
-
-        val drawerOriginKey = drawerLeft.toFloat() * 10000f + drawerTop.toFloat()
-        val boundsStable = !lastSettledBounds.isEmpty &&
-            kotlin.math.abs(settingsBounds.left - lastSettledBounds.left) <= 1 &&
-            kotlin.math.abs(settingsBounds.top - lastSettledBounds.top) <= 1 &&
-            kotlin.math.abs(settingsBounds.right - lastSettledBounds.right) <= 1 &&
-            kotlin.math.abs(settingsBounds.bottom - lastSettledBounds.bottom) <= 1 &&
-            !lastSettledContentX.isNaN() &&
-            kotlin.math.abs(drawerOriginKey - lastSettledContentX) <= 1f
-
-        if (boundsStable) {
-            settledFrameCount = (settledFrameCount + 1).coerceAtMost(10)
-        } else {
-            lastSettledBounds.set(settingsBounds)
-            lastSettledContentX = drawerOriginKey
-            settledFrameCount = 1
-        }
-        if (requireSettled && settledFrameCount < 2) {
-            // Schedule exactly one next-vsync tick so OnPreDrawListener runs again once stationary
-            badge.postOnAnimation { drawerContainer.invalidate() }
-            return false
-        }
+        val localBottom = localTop + avatarHost.height
+        // Only display when the footer is actually resting in the bottom zone (not lifted by an open IME)
+        if (localBottom < drawerH - dp(120f) || localTop < 0 || localTop >= drawerH) return false
 
         ensureBadgeMeasured(badge, drawerW)
+        val badgeW = cachedBadgeWidth
         val badgeH = cachedBadgeHeight
 
-        if (lockedOffsetFromSettingsRight <= 0) return false
-        lockedRestSettingsRight = relSettingsRight
-        lockedRestLeft = (relSettingsRight - lockedOffsetFromSettingsRight)
-            .coerceIn(dp(108f), (settingsBounds.left - drawerLeft - cachedBadgeWidth - dp(6f)).coerceAtLeast(dp(108f)))
-
-        val minFooterTop = (settingsBounds.top - drawerTop - dp(1f)).coerceAtLeast(0)
-        val maxFooterTop = (drawerH - badgeH).coerceAtLeast(minFooterTop)
-        val targetTop = (settingsBounds.centerY() - drawerTop - badgeH / 2).coerceIn(minFooterTop, maxFooterTop)
+        val targetLeft = if (lockedRestLeft > 0) {
+            lockedRestLeft
+        } else {
+            val estProfileRight = localRight + dp(56f)
+            val estSettingsLeft = drawerW - dp(52f)
+            (estProfileRight + (estSettingsLeft - estProfileRight - badgeW) / 2)
+                .coerceIn(dp(118f), (estSettingsLeft - badgeW - dp(8f)).coerceAtLeast(dp(118f)))
+        }
+        val avatarCenterY = (localTop + localBottom) / 2
+        val targetTop = (avatarCenterY - badgeH / 2).coerceIn(0, (drawerH - badgeH).coerceAtLeast(0))
 
         // Anchor at (0, 0) once and position strictly via hardware translationX/translationY:
         // zero requestLayout() inside OnPreDrawListener and zero 1-frame layout snap/drift.
@@ -340,7 +274,7 @@ class QuotaCardOverlay(
                 Gravity.TOP or Gravity.START,
             )
         }
-        val tx = lockedRestLeft.toFloat()
+        val tx = targetLeft.toFloat()
         val ty = targetTop.toFloat()
         if (kotlin.math.abs(badge.translationX - tx) >= 0.5f) {
             badge.translationX = tx
@@ -352,10 +286,9 @@ class QuotaCardOverlay(
     }
 
     /**
-     * Anchors the transparent, borderless 5h/7d bar strictly to the `Settings` gear's exact vertical
-     * center and horizontally centered between `Adam/ULTRA` and `Settings` inside Gemini's static footer (`ckur`).
-     * Locks the invariant distance `(settingsRight - centeredLeft)` only when both `Adam/ULTRA` and `Settings`
-     * are unclipped inside the drawer, eliminating all post-conversation or mid-slide drift.
+     * Calibrates the exact horizontal centering (`lockedRestLeft`) between `Adam/ULTRA` and `Settings`
+     * strictly when `drawerContainer` is stationary at rest (`abs(translationX) < 1f`), then delegates
+     * actual positioning to [applyFooterGeometryFromAvatarHost] (120fps native `SelectedAccountDisc` View).
      */
     private fun positionBadgeInStaticFooter(
         badge: LinearLayout,
@@ -365,74 +298,65 @@ class QuotaCardOverlay(
         val drawerH = drawerContainer.height
         val drawerW = drawerContainer.width
         if (drawerH <= 0 || drawerW <= 0) return false
+        if (drawerContainer.visibility != View.VISIBLE) return false
         if (isImeVisible(drawerContainer)) return false
 
-        val acctName = NativeRobinHooks.footerAccountName
-        val tierLbl = NativeRobinHooks.footerTierLabel
+        // Only calibrate horizontal centering when drawerContainer is completely at rest (not mid-swipe!)
+        if (kotlin.math.abs(drawerContainer.translationX) < 1f) {
+            val containerLoc = IntArray(2)
+            drawerContainer.getLocationOnScreen(containerLoc)
+            val drawerLeft = containerLoc[0]
+            val drawerTop = containerLoc[1]
+            val footerZoneTop = drawerTop + drawerH - dp(108f)
 
-        val containerLoc = IntArray(2)
-        drawerContainer.getLocationOnScreen(containerLoc)
-        val drawerLeft = containerLoc[0]
-        val drawerTop = containerLoc[1]
+            val settingsNode = drawerNodes.lastOrNull {
+                it.bounds.top >= footerZoneTop &&
+                    it.bounds.right > drawerLeft + dp(180f) &&
+                    (it.contentDesc.equals("Settings", ignoreCase = true) ||
+                        it.text.equals("Settings", ignoreCase = true) ||
+                        it.contentDesc.contains("设置"))
+            }
+            if (settingsNode != null) {
+                ensureBadgeMeasured(badge, drawerW)
+                val badgeW = cachedBadgeWidth
+                val gearCenterY = settingsNode.bounds.centerY()
+                val settingsLeft = settingsNode.bounds.left
+                val settingsRight = settingsNode.bounds.right
 
-        val footerZoneTop = drawerTop + drawerH - dp(108f)
-        val settingsNode = drawerNodes.lastOrNull {
-            it.bounds.top >= footerZoneTop &&
-                it.bounds.right > drawerLeft + dp(180f) &&
-                (it.contentDesc.equals("Settings", ignoreCase = true) ||
-                    it.text.equals("Settings", ignoreCase = true) ||
-                    it.contentDesc.contains("设置"))
-        } ?: return false
-
-        if (settingsNode.a11yProvider != null && settingsNode.virtualNodeId != AccessibilityNodeProvider.HOST_VIEW_ID) {
-            settingsProvider = settingsNode.a11yProvider
-            settingsVirtualId = settingsNode.virtualNodeId
-        }
-
-        ensureBadgeMeasured(badge, drawerW)
-        val badgeW = cachedBadgeWidth
-
-        val gearCenterY = settingsNode.bounds.centerY()
-        val settingsLeft = settingsNode.bounds.left
-        val settingsRight = settingsNode.bounds.right
-
-        val knownProfileLabels = buildSet {
-            if (acctName.isNotBlank()) add(acctName.lowercase())
-            if (tierLbl.isNotBlank()) add(tierLbl.lowercase())
-            add("ultra")
-            add("advanced")
-            add("pro")
-            add("plus")
-        }
-
-        val profileNodes = drawerNodes.filter { n ->
-            val txt = n.text.trim()
-            txt.isNotEmpty() &&
-                knownProfileLabels.contains(txt.lowercase()) &&
-                kotlin.math.abs(n.bounds.centerY() - gearCenterY) <= dp(24f) &&
-                n.bounds.right < settingsLeft - dp(80f)
-        }
-
-        // Only update horizontal centering offset when profile labels are completely unclipped at left edge
-        val minProfileLeft = profileNodes.minOfOrNull { it.bounds.left } ?: -1
-        if (profileNodes.isNotEmpty() && minProfileLeft >= drawerLeft + dp(44f)) {
-            val profileRight = profileNodes.maxOf { it.bounds.right }
-            val relProfileRight = profileRight - drawerLeft
-            val relSettingsLeft = settingsLeft - drawerLeft
-            val relSettingsRight = settingsRight - drawerLeft
-            val centeredLeft = relProfileRight + (relSettingsLeft - relProfileRight - badgeW) / 2
-            val minLeft = (relProfileRight + dp(8f)).coerceAtLeast(dp(108f))
-            val maxLeft = (relSettingsLeft - badgeW - dp(8f)).coerceAtLeast(minLeft)
-            val targetLeft = centeredLeft.coerceIn(minLeft, maxLeft)
-
-            lockedOffsetFromSettingsRight = relSettingsRight - targetLeft
-            if (minProfileLeft >= drawerLeft + dp(54f) && relSettingsRight >= (drawerW * 0.72f).toInt()) {
-                lockedRestSettingsRight = relSettingsRight
-                lockedRestLeft = targetLeft
+                val acctName = NativeRobinHooks.footerAccountName
+                val tierLbl = NativeRobinHooks.footerTierLabel
+                val knownProfileLabels = buildSet {
+                    if (acctName.isNotBlank()) add(acctName.lowercase())
+                    if (tierLbl.isNotBlank()) add(tierLbl.lowercase())
+                    add("ultra")
+                    add("advanced")
+                    add("pro")
+                    add("plus")
+                }
+                val profileNodes = drawerNodes.filter { n ->
+                    val txt = n.text.trim()
+                    txt.isNotEmpty() &&
+                        knownProfileLabels.contains(txt.lowercase()) &&
+                        kotlin.math.abs(n.bounds.centerY() - gearCenterY) <= dp(24f) &&
+                        n.bounds.right < settingsLeft - dp(80f)
+                }
+                val minProfileLeft = profileNodes.minOfOrNull { it.bounds.left } ?: -1
+                if (profileNodes.isNotEmpty() &&
+                    minProfileLeft >= drawerLeft + dp(54f) &&
+                    (settingsRight - drawerLeft) >= (drawerW * 0.85f).toInt()
+                ) {
+                    val profileRight = profileNodes.maxOf { it.bounds.right }
+                    val relProfileRight = profileRight - drawerLeft
+                    val relSettingsLeft = settingsLeft - drawerLeft
+                    val centeredLeft = relProfileRight + (relSettingsLeft - relProfileRight - badgeW) / 2
+                    val minLeft = (relProfileRight + dp(8f)).coerceAtLeast(dp(108f))
+                    val maxLeft = (relSettingsLeft - badgeW - dp(8f)).coerceAtLeast(minLeft)
+                    lockedRestLeft = centeredLeft.coerceIn(minLeft, maxLeft)
+                }
             }
         }
 
-        return applyFooterGeometryFromSettingsBounds(badge, drawerContainer, settingsNode.bounds)
+        return applyFooterGeometryFromAvatarHost(badge, drawerContainer)
     }
 
     private fun ensureBadgeView(drawerContainer: ViewGroup): LinearLayout {

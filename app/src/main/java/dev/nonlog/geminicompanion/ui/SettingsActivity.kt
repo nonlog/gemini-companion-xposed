@@ -381,6 +381,12 @@ class SettingsActivity : ComponentActivity() {
                 ) { v -> updateSettings { it.copy(replaceNotebooks = v) } }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 ToggleRow(
+                    title = "Compact top sidebar menu",
+                    desc = "Keep New chat, Scheduled, Connectors & More; fold other top links",
+                    checked = settings.compactTopNav,
+                ) { v -> updateSettings { it.copy(compactTopNav = v) } }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                ToggleRow(
                     title = "5h / 7d Usage Quota Bar",
                     desc = "Stationary borderless progress bars in the sidebar footer",
                     checked = settings.quotaCardEnabled,

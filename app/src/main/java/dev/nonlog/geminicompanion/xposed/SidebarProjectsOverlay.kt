@@ -270,6 +270,18 @@ class SidebarProjectsOverlay(
             })
             body.addView(GeminiSheetHelper.makeSheetListRow(
                 activity,
+                "Compact top menu + Connectors",
+                p,
+                icon = lumiIcon("assistant_lumi_icons_tune_24", "gs2_tune_wght300rond100_vd_theme_24"),
+                trailing = if (settings.compactTopNav) "ON" else "OFF",
+            ) {
+                val next = settings.copy(compactTopNav = !settings.compactTopNav)
+                CompanionBridge.saveSettings(activity, next)
+                onSettingsChanged(next)
+                sheet.dismiss()
+            })
+            body.addView(GeminiSheetHelper.makeSheetListRow(
+                activity,
                 "Copy Projects JSON",
                 p,
                 icon = lumiIcon("assistant_lumi_icons_copy_24", "gs2_copy_wght300rond100_vd_theme_24"),
