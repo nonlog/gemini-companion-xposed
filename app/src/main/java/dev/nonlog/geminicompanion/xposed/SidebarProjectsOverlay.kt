@@ -425,6 +425,48 @@ class SidebarProjectsOverlay(
      * headerless drag handle (`title = null, subtitle = null`), `#1C1C1C` surface, `56dp` rows,
      * `24dp` Lumi icons, `17.5sp` `#F2F2F2` labels, and neutral `#F2F2F2` Delete row.
      */
+    fun showMoreNavSheet() {
+        val folded = NativeRobinHooks.foldedQuickLinks.toList()
+        val settings = CompanionBridge.loadSettings(activity)
+        GeminiSheetHelper.showBottomSheet(
+            activity,
+            title = null,
+            subtitle = null,
+            edgeToEdgeList = true,
+        ) { sheet, body, p ->
+            for (item in folded) {
+                val icon = when (item.enumName.uppercase(Locale.US)) {
+                    "LIBRARY" -> lumiIcon("assistant_lumi_icons_photo_library_24", "assistant_lumi_icons_collections_bookmark_24", "assistant_lumi_icons_folder_24")
+                    "IMAGES" -> lumiIcon("assistant_lumi_icons_image_24", "assistant_lumi_icons_palette_24")
+                    "CUSTOMIZE" -> lumiIcon("assistant_lumi_icons_tune_24", "assistant_lumi_icons_extension_24")
+                    "VIDEOS" -> lumiIcon("assistant_lumi_icons_movie_24", "assistant_lumi_icons_videocam_24")
+                    "GEMS" -> lumiIcon("assistant_lumi_icons_diamond_24", "assistant_lumi_icons_auto_awesome_24")
+                    else -> lumiIcon("assistant_lumi_icons_apps_24", "assistant_lumi_icons_spark_24")
+                }
+                body.addView(GeminiSheetHelper.makeSheetListRow(
+                    activity,
+                    item.displayLabel,
+                    p,
+                    icon = icon,
+                ) {
+                    sheet.dismiss()
+                    NativeRobinHooks.triggerQuickLink(item.ckuo)
+                })
+            }
+            body.addView(GeminiSheetHelper.makeSheetListRow(
+                activity,
+                if (settings.compactTopNav) "Expand top sidebar menu" else "Compact top sidebar menu",
+                p,
+                icon = lumiIcon("assistant_lumi_icons_tune_24", "gs2_tune_wght300rond100_vd_theme_24"),
+            ) {
+                val next = settings.copy(compactTopNav = !settings.compactTopNav)
+                CompanionBridge.saveSettings(activity, next)
+                onSettingsChanged(next)
+                sheet.dismiss()
+            })
+        }
+    }
+
     private fun showFolderOptionsSheet(proj: ProjectFolder) {
         GeminiSheetHelper.showBottomSheet(
             activity,

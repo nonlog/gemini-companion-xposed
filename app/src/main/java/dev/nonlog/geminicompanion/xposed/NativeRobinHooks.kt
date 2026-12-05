@@ -37,6 +37,14 @@ object NativeRobinHooks {
         "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.chat.ModeSelectorViewModel"
     private const val USAGE_LIMITS_VM_CLASS =
         "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.usagelimits.UsageLimitsViewModel"
+    private const val CUSTOMIZE_VM_CLASS =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.customize.CustomizeViewModel"
+
+    data class FoldedQuickLink(
+        val enumName: String,
+        val displayLabel: String,
+        val ckuo: Any,
+    )
 
     data class KnownThread(
         val normConvId: String,
@@ -58,6 +66,7 @@ object NativeRobinHooks {
     private val threadSheetInstalled = AtomicBoolean(false)
     private val autoHighInstalled = AtomicBoolean(false)
     private val quotaInstalled = AtomicBoolean(false)
+    private val customizeConnectorsInstalled = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
@@ -135,6 +144,47 @@ object NativeRobinHooks {
 
     @Volatile
     private var latestNewChatCkuo: Any? = null
+
+    @Volatile
+    private var latestCustomizeCkuo: Any? = null
+
+    @Volatile
+    private var pendingOpenConnectorsTabAtMs: Long = 0L
+
+    val foldedQuickLinks: java.util.concurrent.CopyOnWriteArrayList<FoldedQuickLink> =
+        java.util.concurrent.CopyOnWriteArrayList()
+
+    private val TOP_NAV_KEEP_ENUMS = setOf(
+        "NEW_CHAT",
+        "SCHEDULED",
+        "NEW_SUPERPROJECT",
+        "ADD_PROJECT",
+        "NOTEBOOKS",
+        "ALL_NOTEBOOKS",
+        "SUPERPROJECTS",
+        "SEARCH_CHAT",
+    )
+
+    private fun friendlyQuickLinkLabel(enumName: String): String = when (enumName.uppercase(Locale.US)) {
+        "LIBRARY" -> "Library"
+        "IMAGES" -> "Images"
+        "CUSTOMIZE" -> "Customize"
+        "VIDEOS" -> "Videos"
+        "GEMS" -> "Gems"
+        "DISCOVER" -> "Discover"
+        "LEARNING" -> "Learning"
+        "YOUR_DAY" -> "Your day"
+        "TASKS" -> "Tasks"
+        "AGENT_SPARK" -> "Tasks"
+        "BUSINESS" -> "Business"
+        "FINANCES" -> "Finances"
+        "VEGA" -> "Vega"
+        "NEW_SPACE" -> "New space"
+        else -> enumName.lowercase(Locale.US)
+            .split('_')
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { w -> w.replaceFirstChar { it.titlecase(Locale.US) } }
+    }
 
     private val unsafeInstance: Any? by lazy {
         runCatching {
@@ -218,6 +268,27 @@ object NativeRobinHooks {
         }.onFailure { t ->
             xlog(Log.WARN, "triggerNativeNewChat failed: ${t.message}")
         }.getOrDefault(false)
+    }
+
+    fun triggerQuickLink(ckuo: Any): Boolean {
+        val handler = latestQuickLinkHandler ?: return false
+        val invokeMethod = latestQuickLinkInvoke ?: return false
+        return runCatching {
+            invokeMethod.invoke(handler, ckuo)
+            true
+        }.onFailure { t ->
+            xlog(Log.WARN, "triggerQuickLink failed: ${t.message}")
+        }.getOrDefault(false)
+    }
+
+    fun triggerConnectorsSettings(): Boolean {
+        val ckuo = latestCustomizeCkuo ?: foldedQuickLinks.firstOrNull {
+            it.enumName.equals("CUSTOMIZE", ignoreCase = true)
+        }?.ckuo ?: return false
+        pendingOpenConnectorsTabAtMs = System.currentTimeMillis()
+        val ok = triggerQuickLink(ckuo)
+        if (!ok) pendingOpenConnectorsTabAtMs = 0L
+        return ok
     }
 
     private fun tryCreateViewModelFromOwner(owner: Any, vmClass: Class<*>): Any? {
@@ -364,6 +435,9 @@ object NativeRobinHooks {
     var onUnindexedChatClicked: ((title: String) -> Unit)? = null
 
     @Volatile
+    var onMoreNavClicked: (() -> Unit)? = null
+
+    @Volatile
     var onQuotaCaptured: ((QuotaSnapshot) -> Unit)? = null
 
     @Volatile
@@ -465,6 +539,7 @@ object NativeRobinHooks {
         if (!threadSheetInstalled.get()) installThreadSheetHooks(module, classLoader, map)
         if (!autoHighInstalled.get()) installAutoHighHooks(module, classLoader, map)
         if (!quotaInstalled.get()) installQuotaHooks(module, classLoader, map)
+        if (!customizeConnectorsInstalled.get()) installCustomizeConnectorsTabHook(module, classLoader)
 
         val okCount = listOf(
             sideNavInstalled.get(),
@@ -940,7 +1015,78 @@ object NativeRobinHooks {
                         }
 
                         val newCkuy = shallowClone(origCkuy)
-                        ckuyBodyField.set(newCkuy, newBody)
+                        if (settings.compactTopNav) {
+                            val collectedFolded = ArrayList<FoldedQuickLink>()
+                            val seenFolded = HashSet<String>()
+
+                            fun shouldFoldQuickLink(item: Any?): Boolean {
+                                if (item == null || item.javaClass != ckuoClass) return false
+                                val eName = ((ckuoTypeField.get(item) as? Enum<*>)?.name ?: "").uppercase(Locale.US)
+                                if (eName == "CUSTOMIZE") {
+                                    latestCustomizeCkuo = item
+                                }
+                                if (eName.isEmpty() || TOP_NAV_KEEP_ENUMS.contains(eName)) return false
+                                if (seenFolded.add(eName)) {
+                                    collectedFolded.add(FoldedQuickLink(eName, friendlyQuickLinkLabel(eName), item))
+                                }
+                                return true
+                            }
+
+                            val filteredHeader = ArrayList<Any?>()
+                            for (item in topLinks) {
+                                if (!shouldFoldQuickLink(item)) filteredHeader.add(item)
+                            }
+
+                            val finalBody = ArrayList<Any?>()
+                            var insertedTopShortcuts = false
+                            var pastTopLinks = false
+
+                            fun appendTopShortcuts() {
+                                if (insertedTopShortcuts) return
+                                insertedTopShortcuts = true
+                                val hasCustomize = latestCustomizeCkuo != null || collectedFolded.any { it.enumName == "CUSTOMIZE" }
+                                if (hasCustomize) {
+                                    val connId = "gxu_nav_connectors"
+                                    val connSpec = ProjectIconCatalog.specFor("extension", 12)
+                                    if (isComposePainterIconHookActive) {
+                                        customProjectDrawableById[connId] = connSpec.syntheticResId
+                                    }
+                                    val connGtak = buildGtak(connId, "Connectors", 12)
+                                    finalBody.add(ckuvCtor.newInstance(false, connGtak, 7, false))
+                                }
+                                if (collectedFolded.isNotEmpty()) {
+                                    val moreId = "gxu_nav_more"
+                                    val moreSpec = ProjectIconCatalog.specFor("apps", 1)
+                                    if (isComposePainterIconHookActive) {
+                                        customProjectDrawableById[moreId] = moreSpec.syntheticResId
+                                    }
+                                    val moreGtak = buildGtak(moreId, "More", 1)
+                                    finalBody.add(ckuvCtor.newInstance(false, moreGtak, 7, false))
+                                }
+                            }
+
+                            for (item in newBody) {
+                                if (!pastTopLinks && item != null && item.javaClass == ckuoClass) {
+                                    if (!shouldFoldQuickLink(item)) {
+                                        finalBody.add(item)
+                                    }
+                                    continue
+                                }
+                                if (!pastTopLinks) {
+                                    pastTopLinks = true
+                                    appendTopShortcuts()
+                                }
+                                finalBody.add(item)
+                            }
+                            if (!insertedTopShortcuts) appendTopShortcuts()
+
+                            foldedQuickLinks.clear()
+                            foldedQuickLinks.addAll(collectedFolded)
+                            ckuyHeaderField.set(newCkuy, filteredHeader)
+                            ckuyBodyField.set(newCkuy, finalBody)
+                        } else {
+                            ckuyBodyField.set(newCkuy, newBody)
+                        }
                         originalCkuyMap[newCkuy] = origCkuy
 
                         val newCkvq = shallowClone(origCkvq)
@@ -990,6 +1136,14 @@ object NativeRobinHooks {
                 .intercept { chain ->
                     val gtak = chain.getArg(0)
                     val id = if (gtak != null) gtakIdField.get(gtak) as? String else null
+                    if (id == "gxu_nav_connectors") {
+                        mainHandler.post { triggerConnectorsSettings() }
+                        return@intercept null
+                    }
+                    if (id == "gxu_nav_more") {
+                        mainHandler.post { onMoreNavClicked?.invoke() }
+                        return@intercept null
+                    }
                     if (id != null && id.startsWith("gxu_proj_")) {
                         val projId = id.removePrefix("gxu_proj_")
                         mainHandler.post { onProjectFolderClicked?.invoke(projId) }
@@ -1211,6 +1365,76 @@ object NativeRobinHooks {
             xlog(Log.INFO, "Installed native Compose SideNav Projects hooks successfully (${ckwyClass.name}.${gMethod.name})")
         }.onFailure { t ->
             xlog(Log.ERROR, "Native SideNav hook error (${t.javaClass.simpleName}: ${t.message})", t)
+        }
+    }
+
+    private fun installCustomizeConnectorsTabHook(module: XposedModule, cl: ClassLoader) {
+        runCatching {
+            val vmClass = Class.forName(CUSTOMIZE_VM_CLASS, false, cl)
+            val ctor = vmClass.declaredConstructors.firstOrNull() ?: return
+            ctor.isAccessible = true
+            module.hook(ctor)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val res = chain.proceed()
+                    val reqAt = pendingOpenConnectorsTabAtMs
+                    if (reqAt > 0L && System.currentTimeMillis() - reqAt <= 6000L) {
+                        pendingOpenConnectorsTabAtMs = 0L
+                        val vm = chain.thisObject
+                        if (vm != null) {
+                            runCatching { switchCustomizeVmToConnectorsTab(vm) }
+                                .onFailure { t -> xlog(Log.WARN, "switchCustomizeVmToConnectorsTab failed: ${t.message}") }
+                        }
+                    }
+                    res
+                }
+            customizeConnectorsInstalled.set(true)
+            xlog(Log.INFO, "Installed CustomizeViewModel Connectors-tab hook")
+        }.onFailure { t ->
+            xlog(Log.WARN, "CustomizeViewModel Connectors-tab hook skipped: ${t.message}")
+        }
+    }
+
+    private fun switchCustomizeVmToConnectorsTab(vm: Any) {
+        val fields = vm.javaClass.declaredFields
+            .filter { !Modifier.isStatic(it.modifiers) }
+            .onEach { it.isAccessible = true }
+
+        // 1. Find the tab enum (e.g. bqhv with APPS / DISCOVER / SKILLS)
+        val tabEnumField = fields.firstOrNull { f ->
+            f.type.isEnum && f.type.enumConstants?.any { (it as? Enum<*>)?.name == "APPS" } == true
+        } ?: return
+        val tabEnumClass = tabEnumField.type
+        val appsEnum = tabEnumClass.enumConstants?.firstOrNull { (it as? Enum<*>)?.name == "APPS" } ?: return
+
+        // Update initial tab field (`s`)
+        runCatching { tabEnumField.set(vm, appsEnum) }
+
+        // 2. Find the MutableStateFlow field (`k`) holding a value object with a field of tabEnumClass (e.g. bqja)
+        for (f in fields) {
+            val flow = f.get(vm) ?: continue
+            val getter = flow.javaClass.methods.firstOrNull { m ->
+                !Modifier.isStatic(m.modifiers) &&
+                    m.parameterCount == 0 &&
+                    m.returnType == Any::class.java &&
+                    m.name != "toString" && m.name != "clone"
+            } ?: continue
+            val curVal = runCatching { getter.invoke(flow) }.getOrNull() ?: continue
+            val innerTabField = curVal.javaClass.declaredFields.firstOrNull {
+                !Modifier.isStatic(it.modifiers) && it.type == tabEnumClass
+            } ?: continue
+            innerTabField.isAccessible = true
+            val cloned = shallowClone(curVal)
+            innerTabField.set(cloned, appsEnum)
+            val setter = flow.javaClass.methods.firstOrNull { m ->
+                !Modifier.isStatic(m.modifiers) &&
+                    m.parameterCount == 1 &&
+                    m.parameterTypes[0] == Any::class.java &&
+                    (m.returnType == Void.TYPE || m.returnType == Boolean::class.javaPrimitiveType)
+            } ?: continue
+            setter.invoke(flow, cloned)
+            xlog(Log.INFO, "Switched CustomizeViewModel to APPS (Connectors) tab via ${f.name}.${setter.name}")
+            return
         }
     }
 

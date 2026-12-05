@@ -31,6 +31,7 @@ class GeminiOverlayController(
     private var syncPending = false
     private var lastDrawerOpen: Boolean? = null
     private var activePreDrawDrawer: ViewGroup? = null
+    private var activePreDrawRoot: View? = null
 
     private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
         val d = activePreDrawDrawer
@@ -86,6 +87,11 @@ class GeminiOverlayController(
         NativeRobinHooks.onUnindexedChatClicked = { title ->
             if (!destroyed && !activity.isFinishing) {
                 projectsOverlay.openUnindexedChat(title)
+            }
+        }
+        NativeRobinHooks.onMoreNavClicked = {
+            if (!destroyed && !activity.isFinishing) {
+                projectsOverlay.showMoreNavSheet()
             }
         }
         NativeRobinHooks.onQuotaCaptured = { snap ->
@@ -151,16 +157,21 @@ class GeminiOverlayController(
     }
 
     private fun attachPreDrawListener(drawer: ViewGroup) {
-        if (activePreDrawDrawer === drawer) return
+        val root = activity.window?.decorView ?: drawer
+        if (activePreDrawDrawer === drawer && activePreDrawRoot === root) return
         detachPreDrawListener()
         activePreDrawDrawer = drawer
-        runCatching { drawer.viewTreeObserver?.addOnPreDrawListener(preDrawListener) }
+        activePreDrawRoot = root
+        runCatching { root.viewTreeObserver?.addOnPreDrawListener(preDrawListener) }
     }
 
     private fun detachPreDrawListener() {
-        val prev = activePreDrawDrawer ?: return
+        val prevRoot = activePreDrawRoot
         activePreDrawDrawer = null
-        runCatching { prev.viewTreeObserver?.removeOnPreDrawListener(preDrawListener) }
+        activePreDrawRoot = null
+        if (prevRoot != null) {
+            runCatching { prevRoot.viewTreeObserver?.removeOnPreDrawListener(preDrawListener) }
+        }
     }
 
     private fun scheduleSync(delayMs: Long) {

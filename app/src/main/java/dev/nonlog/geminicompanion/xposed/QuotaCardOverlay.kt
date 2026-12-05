@@ -47,9 +47,12 @@ class QuotaCardOverlay(
     private var lockedOffsetFromSettingsRight: Int = -1
     private var lockedRestSettingsRight: Int = -1
     private var lockedRestLeft: Int = -1
-    private var prevSettingsRightSample: Int = -1
     private var cachedBadgeWidth: Int = 0
     private var cachedBadgeHeight: Int = 0
+    private var cachedContentPaneRef: java.lang.ref.WeakReference<View>? = null
+    private var lastSettledBounds = Rect()
+    private var lastSettledContentX: Float = Float.NaN
+    private var settledFrameCount: Int = 0
 
     fun loadInitial() {
         val cached = CompanionBridge.loadQuota(activity)
@@ -111,50 +114,81 @@ class QuotaCardOverlay(
         renderBadge(settings)
         val positioned = positionBadgeInStaticFooter(badge, drawerContainer, drawerNodes)
         if (!positioned) {
-            badge.visibility = View.INVISIBLE
+            hideBadgeSilently(badge, gone = false)
             return
         }
-        if (badge.visibility != View.VISIBLE) {
-            badge.visibility = View.VISIBLE
-            badge.bringToFront()
-        }
+        revealBadgeCleanly(badge)
     }
 
     /**
-     * Ultra-lightweight (<0.04ms) per-frame tracker invoked from ViewTreeObserver.OnPreDrawListener
-     * while the sidebar is open. Queries ONLY the cached Settings virtual node ID so the quota bar:
-     * 1. Glides horizontally 1:1 with the Compose drawer sheet via hardware `translationX` (zero mid-slide X jump).
-     * 2. Updates `topMargin` on the exact frame `Settings.centerY()` settles after opening any conversation.
+     * Ultra-lightweight (<0.04ms) per-frame tracker invoked from decorView's OnPreDrawListener
+     * while the sidebar is open. Verifies Settings node identity, checks the real main content
+     * pane (`assistant_robin_side_nav_host_content_container`) position directly (immune to
+     * obfuscated DrawerLayout class names), positions via hardware translationX/translationY
+     * (zero setLayoutParams inside onPreDraw), and requires 2 consecutive settled frames before
+     * revealing so opening a conversation + swiping the sidebar never drifts or jumps.
      */
     fun syncPreDrawFrame(drawerContainer: ViewGroup, settings: CompanionSettings) {
         val badge = badgeContainer ?: return
         if (!settings.enabled || !settings.quotaCardEnabled) {
-            badge.visibility = View.GONE
+            hideBadgeSilently(badge, gone = true)
             return
         }
         val provider = settingsProvider ?: return
         if (settingsVirtualId == AccessibilityNodeProvider.HOST_VIEW_ID) return
         if (isImeVisible(drawerContainer)) {
-            badge.visibility = View.INVISIBLE
+            hideBadgeSilently(badge, gone = false)
             return
         }
-        val info = runCatching { provider.createAccessibilityNodeInfo(settingsVirtualId) }.getOrNull() ?: return
+        val info = runCatching { provider.createAccessibilityNodeInfo(settingsVirtualId) }.getOrNull() ?: run {
+            hideBadgeSilently(badge, gone = false)
+            return
+        }
+        // Guard against Compose recycling virtualNodeId after opening a conversation
+        val cd = info.contentDescription?.toString().orEmpty()
+        val txt = info.text?.toString().orEmpty()
+        val isStillSettings = cd.equals("Settings", ignoreCase = true) ||
+            txt.equals("Settings", ignoreCase = true) ||
+            cd.contains("设置") ||
+            txt.contains("设置")
+        if (!isStillSettings) {
+            settingsVirtualId = AccessibilityNodeProvider.HOST_VIEW_ID
+            hideBadgeSilently(badge, gone = false)
+            return
+        }
+
         val r = Rect()
         runCatching { info.getBoundsInScreen(r) }
-        val ok = applyFooterGeometryFromSettingsBounds(badge, drawerContainer, r)
+        val ok = applyFooterGeometryFromSettingsBounds(badge, drawerContainer, r, requireSettled = true)
         if (!ok) {
-            if (badge.visibility == View.VISIBLE) badge.visibility = View.INVISIBLE
-        } else if (badge.visibility != View.VISIBLE) {
-            badge.visibility = View.VISIBLE
-            badge.bringToFront()
+            hideBadgeSilently(badge, gone = false, resetSettled = false)
+        } else {
+            revealBadgeCleanly(badge)
         }
     }
 
     fun hide() {
-        prevSettingsRightSample = -1
-        badgeContainer?.let {
-            it.translationX = 0f
-            it.visibility = View.GONE
+        settledFrameCount = 0
+        lastSettledBounds.setEmpty()
+        lastSettledContentX = Float.NaN
+        badgeContainer?.let { hideBadgeSilently(it, gone = true) }
+    }
+
+    private fun hideBadgeSilently(badge: LinearLayout, gone: Boolean, resetSettled: Boolean = true) {
+        if (resetSettled) {
+            settledFrameCount = 0
+        }
+        val targetVis = if (gone) View.GONE else View.INVISIBLE
+        if (badge.visibility != targetVis) {
+            badge.visibility = targetVis
+        }
+    }
+
+    private fun revealBadgeCleanly(badge: LinearLayout) {
+        if (badge.alpha != 1f) badge.alpha = 1f
+        if (badge.visibility != View.VISIBLE) {
+            badge.visibility = View.VISIBLE
+            badge.bringToFront()
         }
     }
 
@@ -193,53 +227,96 @@ class QuotaCardOverlay(
         }
     }
 
-    private fun isDrawerOverlappedByMainPane(drawerContainer: ViewGroup, drawerW: Int): Boolean {
-        var cur: View = drawerContainer
-        for (depth in 0 until 4) {
-            val p = cur.parent as? ViewGroup ?: break
-            if (p.javaClass.simpleName.contains("Drawer", ignoreCase = true)) {
-                for (i in 0 until p.childCount) {
-                    val sibling = p.getChildAt(i)
-                    if (sibling === cur || sibling.visibility != View.VISIBLE) continue
-                    if (sibling.width >= drawerW / 2 && sibling.x < drawerW * 0.96f) {
-                        return true
-                    }
-                }
-                break
-            }
-            cur = p
+    private fun findMainContentPane(drawerContainer: ViewGroup): View? {
+        cachedContentPaneRef?.get()?.let { cached ->
+            if (cached.isAttachedToWindow) return cached
         }
-        return false
+        val decor = activity.window?.decorView
+        val found = if (decor != null) {
+            UiNodeInspector.findViewByResourceName(decor, "assistant_robin_side_nav_host_content_container")
+        } else {
+            null
+        }
+        if (found != null) {
+            cachedContentPaneRef = java.lang.ref.WeakReference(found)
+            return found
+        }
+        // Fallback: largest visible sibling under the overlapping drawer host
+        val parent = drawerContainer.parent as? ViewGroup ?: return null
+        for (i in 0 until parent.childCount) {
+            val sibling = parent.getChildAt(i)
+            if (sibling !== drawerContainer && sibling.visibility == View.VISIBLE && sibling.width >= drawerContainer.width / 2) {
+                cachedContentPaneRef = java.lang.ref.WeakReference(sibling)
+                return sibling
+            }
+        }
+        return null
+    }
+
+    private fun isDrawerOverlappedByMainPane(
+        drawerContainer: ViewGroup,
+        drawerW: Int,
+        minClearX: Float = drawerW * 0.82f,
+    ): Boolean {
+        val contentPane = findMainContentPane(drawerContainer) ?: return false
+        if (contentPane.visibility != View.VISIBLE || contentPane.width < drawerW / 2) return false
+        // In Gemini's OverlappingDrawerLayout, the open drawer leaves a sliver of contentPane at the right edge
+        // (~88-96% of screen width). Only treat as overlapped when contentPane covers the Settings/quota zone.
+        return contentPane.x < minClearX
     }
 
     private fun applyFooterGeometryFromSettingsBounds(
         badge: LinearLayout,
         drawerContainer: ViewGroup,
         settingsBounds: Rect,
+        requireSettled: Boolean = false,
     ): Boolean {
         val drawerH = drawerContainer.height
         val drawerW = drawerContainer.width
         if (drawerH <= 0 || drawerW <= 0) return false
-        // Hide immediately if Settings gear is clipped or if the main chat pane is sliding over the drawer
-        if (settingsBounds.width() < dp(20f) || settingsBounds.height() < dp(20f)) return false
-        if (isDrawerOverlappedByMainPane(drawerContainer, drawerW)) return false
-
         val containerLoc = IntArray(2)
         drawerContainer.getLocationOnScreen(containerLoc)
         val drawerLeft = containerLoc[0]
         val drawerTop = containerLoc[1]
 
-        val footerZoneTop = drawerTop + drawerH - dp(108f)
-        if (settingsBounds.top < footerZoneTop) return false
-
+        // Hide immediately if Settings gear is clipped or slid off-screen during a swipe gesture
+        if (settingsBounds.width() < dp(20f) || settingsBounds.height() < dp(20f)) {
+            settledFrameCount = 0
+            return false
+        }
         val relSettingsRight = settingsBounds.right - drawerLeft
-        val isMoving = prevSettingsRightSample > 0 && kotlin.math.abs(relSettingsRight - prevSettingsRightSample) > 2
-        prevSettingsRightSample = relSettingsRight
+        if (relSettingsRight < (drawerW * 0.85f).toInt()) {
+            settledFrameCount = 0
+            return false
+        }
 
-        // Hide immediately while the sidebar is partially open/closed or mid-drag so the quota bar
-        // NEVER floats over the chat pane or drifts vertically/horizontally during swipe gestures.
-        val isFullyOpenAtRest = relSettingsRight >= (drawerW * 0.85f).toInt() && !isMoving
-        if (!isFullyOpenAtRest) return false
+        val footerZoneTop = drawerTop + drawerH - dp(108f)
+        if (settingsBounds.top < footerZoneTop) {
+            settledFrameCount = 0
+            return false
+        }
+
+        val drawerOriginKey = drawerLeft.toFloat() * 10000f + drawerTop.toFloat()
+        val boundsStable = !lastSettledBounds.isEmpty &&
+            kotlin.math.abs(settingsBounds.left - lastSettledBounds.left) <= 1 &&
+            kotlin.math.abs(settingsBounds.top - lastSettledBounds.top) <= 1 &&
+            kotlin.math.abs(settingsBounds.right - lastSettledBounds.right) <= 1 &&
+            kotlin.math.abs(settingsBounds.bottom - lastSettledBounds.bottom) <= 1 &&
+            !lastSettledContentX.isNaN() &&
+            kotlin.math.abs(drawerOriginKey - lastSettledContentX) <= 1f
+
+        if (boundsStable) {
+            settledFrameCount = (settledFrameCount + 1).coerceAtMost(10)
+        } else {
+            lastSettledBounds.set(settingsBounds)
+            lastSettledContentX = drawerOriginKey
+            settledFrameCount = 1
+        }
+        if (requireSettled && settledFrameCount < 2) {
+            // Schedule exactly one next-vsync tick so OnPreDrawListener runs again once stationary
+            badge.postOnAnimation { drawerContainer.invalidate() }
+            return false
+        }
 
         ensureBadgeMeasured(badge, drawerW)
         val badgeH = cachedBadgeHeight
@@ -253,24 +330,23 @@ class QuotaCardOverlay(
         val maxFooterTop = (drawerH - badgeH).coerceAtLeast(minFooterTop)
         val targetTop = (settingsBounds.centerY() - drawerTop - badgeH / 2).coerceIn(minFooterTop, maxFooterTop)
 
-        val lp = (badge.layoutParams as? FrameLayout.LayoutParams)
-            ?: FrameLayout.LayoutParams(
+        // Anchor at (0, 0) once and position strictly via hardware translationX/translationY:
+        // zero requestLayout() inside OnPreDrawListener and zero 1-frame layout snap/drift.
+        val lp = badge.layoutParams as? FrameLayout.LayoutParams
+        if (lp == null || lp.gravity != (Gravity.TOP or Gravity.START) || lp.marginStart != 0 || lp.topMargin != 0) {
+            badge.layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.START,
             )
-        if (lp.gravity != (Gravity.TOP or Gravity.START) ||
-            kotlin.math.abs(lp.marginStart - lockedRestLeft) >= 1 ||
-            kotlin.math.abs(lp.topMargin - targetTop) >= 1
-        ) {
-            lp.gravity = Gravity.TOP or Gravity.START
-            lp.marginStart = lockedRestLeft
-            lp.topMargin = targetTop
-            lp.bottomMargin = 0
-            badge.layoutParams = lp
         }
-        if (badge.translationX != 0f) {
-            badge.translationX = 0f
+        val tx = lockedRestLeft.toFloat()
+        val ty = targetTop.toFloat()
+        if (kotlin.math.abs(badge.translationX - tx) >= 0.5f) {
+            badge.translationX = tx
+        }
+        if (kotlin.math.abs(badge.translationY - ty) >= 0.5f) {
+            badge.translationY = ty
         }
         return true
     }

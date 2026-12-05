@@ -6,6 +6,7 @@ data class CompanionSettings(
     val enabled: Boolean = true,
     val projectsEnabled: Boolean = true,
     val replaceNotebooks: Boolean = true,
+    val compactTopNav: Boolean = true,
     val quotaCardEnabled: Boolean = true,
     val autoThinkingLevel: String = LEVEL_HIGH,
     val showRemainingMode: Boolean = false,
@@ -36,6 +37,7 @@ data class CompanionSettings(
         put("enabled", enabled)
         put("projectsEnabled", projectsEnabled)
         put("replaceNotebooks", replaceNotebooks)
+        put("compactTopNav", compactTopNav)
         put("quotaCardEnabled", quotaCardEnabled)
         put("autoThinkingLevel", normalizedThinkingLevel)
         put("autoHighEnabled", autoHighEnabled)
@@ -74,6 +76,7 @@ data class CompanionSettings(
                     enabled = obj.optBoolean("enabled", true),
                     projectsEnabled = obj.optBoolean("projectsEnabled", true),
                     replaceNotebooks = obj.optBoolean("replaceNotebooks", true),
+                    compactTopNav = obj.optBoolean("compactTopNav", true),
                     quotaCardEnabled = obj.optBoolean("quotaCardEnabled", true),
                     autoThinkingLevel = level,
                     showRemainingMode = obj.optBoolean("showRemainingMode", false),
