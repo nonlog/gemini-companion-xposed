@@ -34,24 +34,24 @@ class GeminiCompanionEntry : XposedModule() {
             val remote = m.invoke(this, dev.nonlog.geminicompanion.storage.CompanionProvider.PREFS_NAME) as? android.content.SharedPreferences
             CompanionBridge.setRemotePreferences(remote)
         }
-        log(Log.INFO, TAG, "Loaded Gemini Companion v0.5.0 in process=$currentProcessName api=$apiVersion")
+        log(Log.INFO, TAG, "Loaded Gemini Companion v0.8.0 (DexKit Auto-Adapt) in process=$currentProcessName api=$apiVersion")
     }
 
     override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
         if (param.packageName != GOOGLE_APP_PKG) return
-        installHooks(param.defaultClassLoader)
+        installBootstrapHooks()
     }
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         if (param.packageName != GOOGLE_APP_PKG) return
-        installHooks(param.classLoader)
+        installBootstrapHooks()
     }
 
-    private fun installHooks(classLoader: ClassLoader) {
-        NativeRobinHooks.install(this, classLoader)
+    private fun installBootstrapHooks() {
+        if (!RobinDexResolver.isRobinEligibleProcess(currentProcessName)) return
         if (!HOOKS_INSTALLED.compareAndSet(false, true)) return
 
-        // 1. Hook Application.attach(Context) — always invoked by LoadedApk even if subclass skips super.onCreate()
+        // 1. Hook Application.attach(Context) — runs before Application.onCreate(), Hilt init, and any Activity
         runCatching {
             val attachMethod = Application::class.java.getDeclaredMethod("attach", Context::class.java)
             hook(attachMethod)
@@ -61,7 +61,7 @@ class GeminiCompanionEntry : XposedModule() {
                     val app = chain.thisObject as? Application
                     if (app != null) {
                         NativeRobinHooks.appContext = app
-                        app.classLoader?.let { NativeRobinHooks.install(this@GeminiCompanionEntry, it) }
+                        app.classLoader?.let { NativeRobinHooks.install(this@GeminiCompanionEntry, it, currentProcessName) }
                         NativeRobinHooks.refreshCache(app)
                         registerActivityCallbacks(app, "Application.attach")
                     }
@@ -91,9 +91,17 @@ class GeminiCompanionEntry : XposedModule() {
         }
     }
 
+    private fun heartbeatLabel(): String {
+        val base = currentProcessName.ifBlank { GOOGLE_APP_PKG }
+        val summary = NativeRobinHooks.activeHookSummary
+        return if (summary.isNotBlank()) "$base · $summary" else base
+    }
+
     private fun ensureControllerAttached(activity: Activity, source: String) {
-        NativeRobinHooks.appContext = activity.applicationContext ?: activity
-        runCatching { CompanionBridge.recordHeartbeat(activity, currentProcessName.ifBlank { GOOGLE_APP_PKG }) }
+        val appCtx = activity.applicationContext ?: activity
+        NativeRobinHooks.appContext = appCtx
+        activity.classLoader?.let { NativeRobinHooks.install(this, it, currentProcessName) }
+        runCatching { CompanionBridge.recordHeartbeat(activity, heartbeatLabel()) }
         val existing = controllers[activity]
         if (existing != null) {
             existing.onResume()
@@ -108,7 +116,7 @@ class GeminiCompanionEntry : XposedModule() {
     private fun registerActivityCallbacks(app: Application, source: String) {
         if (!LIFECYCLE_REGISTERED.compareAndSet(false, true)) return
         log(Log.INFO, TAG, "Registering ActivityLifecycleCallbacks via $source ($currentProcessName)")
-        runCatching { CompanionBridge.recordHeartbeat(app, currentProcessName.ifBlank { GOOGLE_APP_PKG }) }
+        runCatching { CompanionBridge.recordHeartbeat(app, heartbeatLabel()) }
 
         app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {

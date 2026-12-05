@@ -13,8 +13,8 @@ android {
         applicationId = "dev.nonlog.geminicompanion"
         minSdk = 28
         targetSdk = 36
-        versionCode = 703
-        versionName = "0.7.3"
+        versionCode = 800
+        versionName = "0.8.0"
     }
 
     buildTypes {
@@ -36,6 +36,9 @@ android {
     }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += setOf("/META-INF/{AL2.0,LGPL2.1}")
         }
@@ -49,6 +52,7 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.material3:material3")
+    implementation("org.luckypray:dexkit:2.3.1")
     compileOnly(project(":libxposed-stubs"))
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

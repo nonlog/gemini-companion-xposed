@@ -1,0 +1,715 @@
+package dev.nonlog.geminicompanion.xposed
+
+import android.content.Context
+import android.os.Build
+import android.util.Log
+import org.json.JSONObject
+import org.luckypray.dexkit.DexKitBridge
+import org.luckypray.dexkit.query.enums.StringMatchType
+import java.io.File
+import java.io.RandomAccessFile
+import java.lang.reflect.Modifier
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipFile
+
+/**
+ * Version-independent DexKit runtime symbol resolver + per-version disk cache (`noBackupFilesDir`).
+ *
+ * - On normal launches (same Google App `versionCode` + `lastUpdateTime` + APK size/mtime + schema),
+ *   reads the cached symbol map in < 1 ms without loading `libdexkit.so` into memory.
+ * - Whenever Google Play Store updates the Google App, automatically scans `base.apk` via DexKit C++
+ *   using stable Kotlin `data class` `toString()` prefixes, enum names, resource identifiers, and
+ *   method type signatures (~120–250 ms once per app update) and atomically caches the result.
+ */
+data class RobinHookMap(
+    val schemaVersion: Int = SCHEMA_VERSION,
+    val fingerprint: String,
+    val hostVersionName: String,
+    val hostVersionCode: Long,
+    // 1. SideNav Compose
+    val sideNavComposeClass: String,
+    val screenArgsClass: String,
+    val uiStateClass: String,
+    val sectionHeaderClass: String,
+    val quickLinkClass: String,
+    val quickLinkEnumClass: String,
+    val folderItemClass: String,
+    val threadItemClass: String,
+    val spacerItemClass: String,
+    val settingsItemClass: String,
+    val quickLinkClickClass: String,
+    val sideNavHandlerClass: String,
+    val longClickLambdaClass: String,
+    val kotlinUnitClass: String,
+    val mutableStateClass: String,
+    val structuralPolicyClass: String,
+    // 2. Compose Vector Icons (63 custom 960x960 icons)
+    val painterIconClass: String,
+    val resourceIconClass: String,
+    val bitmapPainterClass: String,
+    val androidImageBitmapClass: String,
+    val iconRendererClass: String,
+    val iconRendererMethod: String,
+    val folderRowLambdaClass: String,
+    // 3. Compose Thread Menu & Legacy Thread Bottom Sheet
+    val composeThreadMenuClass: String,
+    val composeThreadMenuMethod: String,
+    val threadActionItemClass: String,
+    val threadActionEnumClass: String,
+    val composeMenuActionHandlerClass: String,
+    val threadSheetFragClass: String,
+    val threadSheetCollectorClass: String,
+    // 4. AutoHigh (ModeSelectorViewModel)
+    val autoHighCoroutineClass: String,
+    val modeSelectorDataClass: String,
+    val thinkingUiModelClass: String,
+    val thinkingOptionClass: String,
+    val thinkingSelectCoroutineClass: String,
+    val coroutinesLaunchClass: String,
+    val coroutinesLaunchMethod: String,
+    // 5. Quota & Hilt Background Refresh (UsageLimitsViewModel)
+    val usageLimitsDataClass: String,
+    val gxuUsageClass: String,
+    val quotaSuccessClass: String,
+    val hiltVmMapClass: String,
+    val hiltVmMapMethod: String,
+) {
+    fun toJsonString(): String = JSONObject().apply {
+        put("schemaVersion", schemaVersion)
+        put("fingerprint", fingerprint)
+        put("hostVersionName", hostVersionName)
+        put("hostVersionCode", hostVersionCode)
+
+        put("sideNavComposeClass", sideNavComposeClass)
+        put("screenArgsClass", screenArgsClass)
+        put("uiStateClass", uiStateClass)
+        put("sectionHeaderClass", sectionHeaderClass)
+        put("quickLinkClass", quickLinkClass)
+        put("quickLinkEnumClass", quickLinkEnumClass)
+        put("folderItemClass", folderItemClass)
+        put("threadItemClass", threadItemClass)
+        put("spacerItemClass", spacerItemClass)
+        put("settingsItemClass", settingsItemClass)
+        put("quickLinkClickClass", quickLinkClickClass)
+        put("sideNavHandlerClass", sideNavHandlerClass)
+        put("longClickLambdaClass", longClickLambdaClass)
+        put("kotlinUnitClass", kotlinUnitClass)
+        put("mutableStateClass", mutableStateClass)
+        put("structuralPolicyClass", structuralPolicyClass)
+
+        put("painterIconClass", painterIconClass)
+        put("resourceIconClass", resourceIconClass)
+        put("bitmapPainterClass", bitmapPainterClass)
+        put("androidImageBitmapClass", androidImageBitmapClass)
+        put("iconRendererClass", iconRendererClass)
+        put("iconRendererMethod", iconRendererMethod)
+        put("folderRowLambdaClass", folderRowLambdaClass)
+
+        put("composeThreadMenuClass", composeThreadMenuClass)
+        put("composeThreadMenuMethod", composeThreadMenuMethod)
+        put("threadActionItemClass", threadActionItemClass)
+        put("threadActionEnumClass", threadActionEnumClass)
+        put("composeMenuActionHandlerClass", composeMenuActionHandlerClass)
+        put("threadSheetFragClass", threadSheetFragClass)
+        put("threadSheetCollectorClass", threadSheetCollectorClass)
+
+        put("autoHighCoroutineClass", autoHighCoroutineClass)
+        put("modeSelectorDataClass", modeSelectorDataClass)
+        put("thinkingUiModelClass", thinkingUiModelClass)
+        put("thinkingOptionClass", thinkingOptionClass)
+        put("thinkingSelectCoroutineClass", thinkingSelectCoroutineClass)
+        put("coroutinesLaunchClass", coroutinesLaunchClass)
+        put("coroutinesLaunchMethod", coroutinesLaunchMethod)
+
+        put("usageLimitsDataClass", usageLimitsDataClass)
+        put("gxuUsageClass", gxuUsageClass)
+        put("quotaSuccessClass", quotaSuccessClass)
+        put("hiltVmMapClass", hiltVmMapClass)
+        put("hiltVmMapMethod", hiltVmMapMethod)
+    }.toString()
+
+    companion object {
+        const val SCHEMA_VERSION = 1
+
+        fun fromJsonString(raw: String): RobinHookMap? = runCatching {
+            val o = JSONObject(raw)
+            if (o.optInt("schemaVersion", 0) != SCHEMA_VERSION) return null
+            RobinHookMap(
+                schemaVersion = SCHEMA_VERSION,
+                fingerprint = o.getString("fingerprint"),
+                hostVersionName = o.optString("hostVersionName", ""),
+                hostVersionCode = o.optLong("hostVersionCode", 0L),
+                sideNavComposeClass = o.getString("sideNavComposeClass"),
+                screenArgsClass = o.getString("screenArgsClass"),
+                uiStateClass = o.getString("uiStateClass"),
+                sectionHeaderClass = o.getString("sectionHeaderClass"),
+                quickLinkClass = o.getString("quickLinkClass"),
+                quickLinkEnumClass = o.getString("quickLinkEnumClass"),
+                folderItemClass = o.getString("folderItemClass"),
+                threadItemClass = o.getString("threadItemClass"),
+                spacerItemClass = o.optString("spacerItemClass", ""),
+                settingsItemClass = o.optString("settingsItemClass", ""),
+                quickLinkClickClass = o.optString("quickLinkClickClass", ""),
+                sideNavHandlerClass = o.getString("sideNavHandlerClass"),
+                longClickLambdaClass = o.getString("longClickLambdaClass"),
+                kotlinUnitClass = o.getString("kotlinUnitClass"),
+                mutableStateClass = o.optString("mutableStateClass", ""),
+                structuralPolicyClass = o.optString("structuralPolicyClass", ""),
+                painterIconClass = o.optString("painterIconClass", ""),
+                resourceIconClass = o.optString("resourceIconClass", ""),
+                bitmapPainterClass = o.optString("bitmapPainterClass", ""),
+                androidImageBitmapClass = o.optString("androidImageBitmapClass", ""),
+                iconRendererClass = o.optString("iconRendererClass", ""),
+                iconRendererMethod = o.optString("iconRendererMethod", ""),
+                folderRowLambdaClass = o.optString("folderRowLambdaClass", ""),
+                composeThreadMenuClass = o.optString("composeThreadMenuClass", ""),
+                composeThreadMenuMethod = o.optString("composeThreadMenuMethod", ""),
+                threadActionItemClass = o.optString("threadActionItemClass", ""),
+                threadActionEnumClass = o.optString("threadActionEnumClass", ""),
+                composeMenuActionHandlerClass = o.optString("composeMenuActionHandlerClass", ""),
+                threadSheetFragClass = o.optString("threadSheetFragClass", ""),
+                threadSheetCollectorClass = o.optString("threadSheetCollectorClass", ""),
+                autoHighCoroutineClass = o.optString("autoHighCoroutineClass", ""),
+                modeSelectorDataClass = o.optString("modeSelectorDataClass", ""),
+                thinkingUiModelClass = o.optString("thinkingUiModelClass", ""),
+                thinkingOptionClass = o.optString("thinkingOptionClass", ""),
+                thinkingSelectCoroutineClass = o.optString("thinkingSelectCoroutineClass", ""),
+                coroutinesLaunchClass = o.optString("coroutinesLaunchClass", ""),
+                coroutinesLaunchMethod = o.optString("coroutinesLaunchMethod", ""),
+                usageLimitsDataClass = o.optString("usageLimitsDataClass", ""),
+                gxuUsageClass = o.optString("gxuUsageClass", ""),
+                quotaSuccessClass = o.optString("quotaSuccessClass", ""),
+                hiltVmMapClass = o.optString("hiltVmMapClass", ""),
+                hiltVmMapMethod = o.optString("hiltVmMapMethod", ""),
+            )
+        }.getOrNull()
+    }
+}
+
+object RobinDexResolver {
+    private const val CACHE_FILE_NAME = "gemini_companion_dexkit_map_v1.json"
+    private const val LOCK_FILE_NAME = "gemini_companion_dexkit_map_v1.lock"
+    private const val MODE_SELECTOR_VM_CLASS =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.chat.ModeSelectorViewModel"
+    private const val USAGE_LIMITS_VM_CLASS =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.usagelimits.UsageLimitsViewModel"
+
+    private val nativeLoaded = AtomicBoolean(false)
+    private val resolveLock = Any()
+
+    @Volatile
+    private var memoryCached: RobinHookMap? = null
+
+    fun isRobinEligibleProcess(processName: String): Boolean {
+        if (processName.isBlank()) return true
+        return processName == "com.google.android.googlequicksearchbox" ||
+            processName.endsWith(":search")
+    }
+
+    fun resolveOrScan(
+        context: Context,
+        classLoader: ClassLoader,
+        logger: (Int, String, Throwable?) -> Unit,
+    ): RobinHookMap? {
+        memoryCached?.let { return it }
+
+        synchronized(resolveLock) {
+            memoryCached?.let { return it }
+
+            val apkPath = context.applicationInfo?.sourceDir.orEmpty()
+            if (apkPath.isEmpty()) {
+                logger(Log.WARN, "DexKit resolver skipped: empty host sourceDir", null)
+                return null
+            }
+
+            val pkgInfo = runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }.getOrNull()
+            val vCode = pkgInfo?.longVersionCode ?: 0L
+            val vName = pkgInfo?.versionName.orEmpty()
+            val lastUpdate = pkgInfo?.lastUpdateTime ?: 0L
+            val apkFile = File(apkPath)
+            val fingerprint = "${vCode}:${lastUpdate}:${apkFile.length()}:${apkFile.lastModified()}:s${RobinHookMap.SCHEMA_VERSION}"
+
+            val baseDir = context.noBackupFilesDir ?: context.filesDir
+            val cacheFile = File(baseDir, CACHE_FILE_NAME)
+
+            readValidCache(cacheFile, fingerprint, classLoader)?.let { hit ->
+                memoryCached = hit
+                logger(
+                    Log.INFO,
+                    "Loaded cached DexKit hook map for Google App $vName ($vCode) in <1ms [sideNav=${hit.sideNavComposeClass}]",
+                    null,
+                )
+                return hit
+            }
+
+            // Cross-process file lock so main & :search never double-scan simultaneously after an update
+            val lockFile = File(baseDir, LOCK_FILE_NAME)
+            return runCatching {
+                RandomAccessFile(lockFile, "rw").use { raf ->
+                    raf.channel.lock().use {
+                        readValidCache(cacheFile, fingerprint, classLoader)?.let { secondHit ->
+                            memoryCached = secondHit
+                            logger(
+                                Log.INFO,
+                                "Loaded newly written DexKit hook map for Google App $vName ($vCode)",
+                                null,
+                            )
+                            return@use secondHit
+                        }
+
+                        val t0 = System.currentTimeMillis()
+                        ensureNativeDexKitLoaded(context, logger)
+                        val scanned = scanHostApk(apkPath, vName, vCode, fingerprint, classLoader, logger)
+                        val elapsed = System.currentTimeMillis() - t0
+                        writeCacheAtomically(cacheFile, scanned.toJsonString())
+                        memoryCached = scanned
+                        logger(
+                            Log.INFO,
+                            "DexKit auto-resolved Google App $vName ($vCode) in ${elapsed}ms -> cached [sideNav=${scanned.sideNavComposeClass}, menu=${scanned.composeThreadMenuClass}.${scanned.composeThreadMenuMethod}, icon=${scanned.iconRendererClass}.${scanned.iconRendererMethod}]",
+                            null,
+                        )
+                        scanned
+                    }
+                }
+            }.onFailure { t ->
+                logger(Log.ERROR, "DexKit auto-resolve failed for $vName ($vCode): ${t.message}", t)
+            }.getOrNull()
+        }
+    }
+
+    private fun readValidCache(cacheFile: File, expectedFingerprint: String, cl: ClassLoader): RobinHookMap? {
+        if (!cacheFile.isFile || cacheFile.length() <= 16L) return null
+        val parsed = runCatching { RobinHookMap.fromJsonString(cacheFile.readText()) }.getOrNull() ?: return null
+        if (parsed.fingerprint != expectedFingerprint) return null
+        val valid = runCatching {
+            Class.forName(parsed.sideNavComposeClass, false, cl)
+            true
+        }.getOrDefault(false)
+        return if (valid) parsed else null
+    }
+
+    private fun writeCacheAtomically(cacheFile: File, json: String) {
+        runCatching {
+            cacheFile.parentFile?.mkdirs()
+            val tmp = File(cacheFile.parentFile, "${cacheFile.name}.tmp.${ android.os.Process.myPid() }")
+            tmp.writeText(json)
+            if (!tmp.renameTo(cacheFile)) {
+                cacheFile.writeText(json)
+                tmp.delete()
+            }
+        }
+    }
+
+    private fun ensureNativeDexKitLoaded(hostContext: Context, logger: (Int, String, Throwable?) -> Unit) {
+        if (nativeLoaded.get()) return
+        val directOk = runCatching {
+            System.loadLibrary("dexkit")
+            true
+        }.getOrDefault(false)
+        if (directOk) {
+            nativeLoaded.set(true)
+            return
+        }
+
+        // Fallback: locate module APK from module ClassLoader or /proc/self/maps and load/extract libdexkit.so
+        val moduleApkPath = findModuleApkPath()
+            ?: error("Unable to locate module APK path for libdexkit.so fallback")
+        val moduleDir = File(moduleApkPath).parentFile
+        val abi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
+        val archFolder = when {
+            abi.startsWith("arm64") -> "arm64"
+            abi.startsWith("armeabi") -> "arm"
+            else -> abi
+        }
+        if (moduleDir != null && archFolder.isNotEmpty()) {
+            val extractedSysLib = File(moduleDir, "lib/$archFolder/libdexkit.so")
+            if (extractedSysLib.isFile && extractedSysLib.canRead()) {
+                System.load(extractedSysLib.absolutePath)
+                nativeLoaded.set(true)
+                logger(Log.INFO, "Loaded libdexkit.so from module lib dir", null)
+                return
+            }
+        }
+
+        val outDir = File(hostContext.codeCacheDir, "gc_dexkit_jni")
+        outDir.mkdirs()
+        val apkLen = File(moduleApkPath).length()
+        val outSo = File(outDir, "libdexkit_${abi}_${apkLen}.so")
+        if (!outSo.isFile || outSo.length() == 0L) {
+            outDir.listFiles()?.forEach { it.delete() }
+            ZipFile(moduleApkPath).use { zip ->
+                val entry = Build.SUPPORTED_ABIS.firstNotNullOfOrNull { candidateAbi ->
+                    zip.getEntry("lib/$candidateAbi/libdexkit.so")
+                } ?: error("libdexkit.so not found inside module APK")
+                val tmpSo = File(outDir, "${outSo.name}.tmp")
+                zip.getInputStream(entry).use { input ->
+                    tmpSo.outputStream().use { output -> input.copyTo(output) }
+                }
+                tmpSo.setReadOnly()
+                if (!tmpSo.renameTo(outSo)) {
+                    tmpSo.copyTo(outSo, overwrite = true)
+                    tmpSo.delete()
+                }
+            }
+        }
+        // Android 14+ W^X dynamic code loading enforcement requires read-only permissions
+        outSo.setReadOnly()
+        System.load(outSo.absolutePath)
+        nativeLoaded.set(true)
+        logger(Log.INFO, "Extracted and loaded read-only libdexkit.so ($abi)", null)
+    }
+
+    private fun findModuleApkPath(): String? {
+        val clStr = RobinDexResolver::class.java.classLoader?.toString().orEmpty()
+        val regex = Regex("""(/[^\s"\]:]+dev\.nonlog\.geminicompanion[^\s"\]:]*\.apk)""")
+        regex.find(clStr)?.groupValues?.getOrNull(1)?.takeIf { File(it).isFile }?.let { return it }
+
+        return runCatching {
+            File("/proc/self/maps").useLines { lines ->
+                lines.mapNotNull { line -> regex.find(line)?.groupValues?.getOrNull(1) }
+                    .firstOrNull { File(it).isFile }
+            }
+        }.getOrNull()
+    }
+
+    private fun scanHostApk(
+        apkPath: String,
+        hostVersionName: String,
+        hostVersionCode: Long,
+        fingerprint: String,
+        cl: ClassLoader,
+        logger: (Int, String, Throwable?) -> Unit,
+    ): RobinHookMap {
+        val bridge = runCatching { DexKitBridge.create(apkPath) }.getOrNull()
+            ?: DexKitBridge.create(cl, false)
+
+        return bridge.use { kit ->
+            val batch = kit.batchFindClassUsingStrings {
+                groups(
+                    mapOf(
+                        "sideNavCompose" to listOf("RobinSideNavScroll"),
+                        "screenArgs" to listOf("ThreadsIaScreenV3Args(uiState="),
+                        "uiState" to listOf("SideNavUiStateV3(headerItems="),
+                        "sectionHeader" to listOf("SectionHeader(id="),
+                        "quickLink" to listOf("QuickLink(type="),
+                        "quickLinkEnum" to listOf("NEW_SUPERPROJECT", "NEW_CHAT", "NOTEBOOKS"),
+                        "folderItem" to listOf("SuperprojectContent(isSelected="),
+                        "threadItem" to listOf("ThreadContent(isSelected="),
+                        "spacerItem" to listOf("SpacerNavItem("),
+                        "settingsItem" to listOf("Settings(isSelected=", ", displayName="),
+                        "quickLinkClick" to listOf("ThreadsIa: quick link click", "Unhandled quick link type: %s"),
+                        "sideNavHandler" to listOf(
+                            "SIDE_NAV_NEW_SUPERPROJECT_BOTTOM_SHEET",
+                            "SIDE_NAV_THREADS_ACTIONS_BOTTOM_SHEET",
+                        ),
+                        "longClickLambda" to listOf("SideNavActionHandlerV3#handleContentItemLongClick"),
+                        "kotlinUnit" to listOf("kotlin.Unit"),
+                        "mutableState" to listOf("MutableState(value=", ")@"),
+                        "structuralPolicy" to listOf("StructuralEqualityPolicy"),
+                        "painterIcon" to listOf("PainterIcon(painter="),
+                        "resourceIcon" to listOf("ResourceIcon(resourceId="),
+                        "bitmapPainter" to listOf("BitmapPainter(image="),
+                        "composeThreadMenu" to listOf("SideNavSelectionHeaderAddToProjectClick"),
+                        "threadActionItem" to listOf("ThreadActionItem(action="),
+                        "threadActionEnum" to listOf("MOVE_TO_PROJECT", "REMOVE_FROM_PROJECT", "SHARE", "DELETE"),
+                        "threadSheetFrag" to listOf(
+                            "Ma-Robin-ThreadsSheet",
+                            "Select button tapped in bottom sheet for threads.",
+                        ),
+                        "threadSheetCollector" to listOf("MoveToProject button tapped in Bottom Sheet for threads."),
+                        "autoHighCoroutine" to listOf("Ma-Robin-ModeSelector", "thinkingLevel: %s, isDisabled: %s"),
+                        "modeSelectorData" to listOf("ModeSelectorComposeData(modePickerConfigs="),
+                        "thinkingUiModel" to listOf("ThinkingLevelUiModel(selectedLevel="),
+                        "thinkingOption" to listOf("ThinkingLevelOption(id="),
+                        "usageLimitsData" to listOf("UsageLimitsData(userTier="),
+                        "gxuUsage" to listOf("GxuUsage(title="),
+                    ),
+                    StringMatchType.StartsWith,
+                )
+            }
+
+            fun reqSingle(key: String): String =
+                batch[key]?.firstOrNull()?.name ?: error("DexKit failed to locate required class '$key'")
+
+            fun optSingle(key: String): String =
+                batch[key]?.firstOrNull()?.name.orEmpty()
+
+            val sideNavComposeName = reqSingle("sideNavCompose")
+            val screenArgsName = reqSingle("screenArgs")
+            val uiStateName = reqSingle("uiState")
+            val sectionHeaderName = reqSingle("sectionHeader")
+            val quickLinkName = reqSingle("quickLink")
+            val quickLinkEnumName = reqSingle("quickLinkEnum")
+            val folderItemName = reqSingle("folderItem")
+            val threadItemName = reqSingle("threadItem")
+            val spacerItemName = optSingle("spacerItem")
+            val settingsItemName = optSingle("settingsItem")
+            val quickLinkClickName = optSingle("quickLinkClick")
+            val sideNavHandlerName = reqSingle("sideNavHandler")
+            val longClickLambdaName = reqSingle("longClickLambda")
+
+            // Resolve kotlin.Unit strictly: static self-typed singleton field
+            val kotlinUnitName = batch["kotlinUnit"].orEmpty().firstOrNull { cd ->
+                runCatching {
+                    val c = Class.forName(cd.name, false, cl)
+                    c.declaredFields.size == 1 &&
+                        Modifier.isStatic(c.declaredFields[0].modifiers) &&
+                        c.declaredFields[0].type == c
+                }.getOrDefault(false)
+            }?.name ?: run {
+                val snc = Class.forName(sideNavComposeName, false, cl)
+                snc.declaredMethods.map { it.returnType }.first { rt ->
+                    rt != Void.TYPE &&
+                        rt.declaredFields.size == 1 &&
+                        Modifier.isStatic(rt.declaredFields[0].modifiers) &&
+                        rt.declaredFields[0].type == rt
+                }.name
+            }
+
+            val mutableStateName = optSingle("mutableState")
+            val structuralPolicyName = optSingle("structuralPolicy")
+
+            // Vector Icon Renderer chain
+            val painterIconName = optSingle("painterIcon")
+            val resourceIconName = optSingle("resourceIcon")
+            val bitmapPainterName = optSingle("bitmapPainter")
+            var androidImageBitmapName = ""
+            var iconRendererClass = ""
+            var iconRendererMethod = ""
+
+            if (painterIconName.isNotEmpty() && resourceIconName.isNotEmpty() && bitmapPainterName.isNotEmpty()) {
+                runCatching {
+                    val painterIconCls = Class.forName(painterIconName, false, cl)
+                    val iconIfaceName = painterIconCls.interfaces.first().name
+                    val iconM = kit.findMethod {
+                        matcher {
+                            returnType("void")
+                            paramTypes(iconIfaceName, null, null, resourceIconName, null, "int", "int")
+                        }
+                    }.firstOrNull()
+                    if (iconM != null) {
+                        iconRendererClass = iconM.className
+                        iconRendererMethod = iconM.methodName
+                    }
+
+                    val bmpPainterCls = Class.forName(bitmapPainterName, false, cl)
+                    val imgBmpIfaceName = bmpPainterCls.declaredConstructors
+                        .first { it.parameterCount == 2 }
+                        .parameterTypes[0].name
+                    androidImageBitmapName = kit.findClass {
+                        matcher {
+                            addInterface(imgBmpIfaceName)
+                            addMethod {
+                                name("<init>")
+                                paramTypes("android.graphics.Bitmap")
+                            }
+                        }
+                    }.firstOrNull()?.name.orEmpty()
+                }.onFailure { e ->
+                    logger(Log.WARN, "DexKit vector icon sub-resolve warning: ${e.message}", null)
+                }
+            }
+
+            val folderRowLambdaName = runCatching {
+                kit.findClass {
+                    matcher {
+                        addMethod {
+                            name("<init>")
+                            paramTypes(null, folderItemName, "int", null, "boolean", null, "int")
+                        }
+                    }
+                }.firstOrNull()?.name
+                    ?: kit.findClass {
+                        matcher {
+                            addMethod {
+                                name("<init>")
+                                paramCount(5, 9)
+                                addParamType(folderItemName)
+                            }
+                        }
+                    }.firstOrNull { cd ->
+                        runCatching {
+                            val c = Class.forName(cd.name, false, cl)
+                            c.declaredConstructors.any { ctor ->
+                                ctor.parameterCount >= 5 &&
+                                    ctor.parameterTypes[1].name == folderItemName &&
+                                    ctor.parameterTypes[2] == Int::class.javaPrimitiveType
+                            }
+                        }.getOrDefault(false)
+                    }?.name.orEmpty()
+            }.getOrDefault("")
+
+            // Compose Thread Menu & Legacy Sheet
+            val composeThreadMenuClass = optSingle("composeThreadMenu")
+            val composeThreadMenuMethod = if (composeThreadMenuClass.isNotEmpty()) {
+                runCatching {
+                    Class.forName(composeThreadMenuClass, false, cl).declaredMethods.firstOrNull { m ->
+                        m.parameterCount >= 6 &&
+                            m.parameterTypes[0] == List::class.java &&
+                            m.parameterTypes[1] == Boolean::class.javaPrimitiveType
+                    }?.name.orEmpty()
+                }.getOrDefault("")
+            } else {
+                ""
+            }
+            val threadActionItemName = optSingle("threadActionItem")
+            val threadActionEnumName = optSingle("threadActionEnum")
+            val composeMenuActionHandlerName = if (threadActionEnumName.isNotEmpty()) {
+                runCatching {
+                    kit.findMethod {
+                        matcher {
+                            name("invoke")
+                            paramCount(2)
+                            addInvoke {
+                                declaredClass(threadActionEnumName)
+                                name("ordinal")
+                            }
+                        }
+                    }.firstOrNull()?.className.orEmpty()
+                }.getOrDefault("")
+            } else {
+                ""
+            }
+
+            val threadSheetFragName = optSingle("threadSheetFrag")
+            val threadSheetCollectorName = optSingle("threadSheetCollector")
+
+            // AutoHigh (ModeSelectorViewModel + direct coroutine launcher, zero magic $cid)
+            val autoHighCoroutineName = optSingle("autoHighCoroutine")
+            val modeSelectorDataName = optSingle("modeSelectorData")
+            val thinkingUiModelName = optSingle("thinkingUiModel")
+            val thinkingOptionName = optSingle("thinkingOption")
+            var thinkingSelectCoroutineName = ""
+            var coroutinesLaunchClass = ""
+            var coroutinesLaunchMethod = ""
+
+            runCatching {
+                val bdntClassData = kit.findClass {
+                    matcher {
+                        addMethod {
+                            name("<init>")
+                            paramTypes(MODE_SELECTOR_VM_CLASS, "java.lang.String", "int", null)
+                        }
+                    }
+                }.firstOrNull()
+                if (bdntClassData != null) {
+                    thinkingSelectCoroutineName = bdntClassData.name
+                    val modeVmCls = Class.forName(MODE_SELECTOR_VM_CLASS, false, cl)
+                    val vmCtor = modeVmCls.declaredConstructors.maxByOrNull { it.parameterCount }!!
+                    val scopeTypeName = vmCtor.parameterTypes[1].name
+                    val dispTypeName = vmCtor.parameterTypes[2].name
+
+                    val caller = kit.findMethod {
+                        matcher {
+                            addInvoke {
+                                declaredClass(thinkingSelectCoroutineName)
+                                name("<init>")
+                            }
+                        }
+                    }.firstOrNull()
+                    val launchM = caller?.invokes?.firstOrNull { inv ->
+                        inv.paramTypeNames.size == 5 &&
+                            inv.paramTypeNames[0] == scopeTypeName &&
+                            inv.paramTypeNames[1] == dispTypeName
+                    }
+                    if (launchM != null) {
+                        coroutinesLaunchClass = launchM.className
+                        coroutinesLaunchMethod = launchM.methodName
+                    }
+                }
+            }.onFailure { e ->
+                logger(Log.WARN, "DexKit AutoHigh sub-resolve warning: ${e.message}", null)
+            }
+
+            // Quota & Hilt Background Refresh
+            val usageLimitsDataName = optSingle("usageLimitsData")
+            val gxuUsageName = optSingle("gxuUsage")
+            val quotaSuccessName = if (usageLimitsDataName.isNotEmpty()) {
+                runCatching {
+                    kit.findClass {
+                        matcher {
+                            addMethod {
+                                name("<init>")
+                                paramTypes(usageLimitsDataName, null, null)
+                            }
+                        }
+                    }.firstOrNull()?.name.orEmpty()
+                }.getOrDefault("")
+            } else {
+                ""
+            }
+
+            var hiltVmMapClass = ""
+            var hiltVmMapMethod = ""
+            runCatching {
+                val mapCandidates = kit.findMethod {
+                    matcher {
+                        paramCount(0)
+                        usingStrings(USAGE_LIMITS_VM_CLASS)
+                    }
+                }
+                for (mc in mapCandidates) {
+                    if (mc.methodName == "<clinit>" || mc.methodName == "<init>") continue
+                    val reflM = runCatching { mc.getMethodInstance(cl) }.getOrNull() ?: continue
+                    if (Map::class.java.isAssignableFrom(reflM.returnType)) {
+                        hiltVmMapClass = mc.className
+                        hiltVmMapMethod = mc.methodName
+                        break
+                    }
+                }
+            }.onFailure { e ->
+                logger(Log.WARN, "DexKit Hilt provider sub-resolve warning: ${e.message}", null)
+            }
+
+            RobinHookMap(
+                fingerprint = fingerprint,
+                hostVersionName = hostVersionName,
+                hostVersionCode = hostVersionCode,
+                sideNavComposeClass = sideNavComposeName,
+                screenArgsClass = screenArgsName,
+                uiStateClass = uiStateName,
+                sectionHeaderClass = sectionHeaderName,
+                quickLinkClass = quickLinkName,
+                quickLinkEnumClass = quickLinkEnumName,
+                folderItemClass = folderItemName,
+                threadItemClass = threadItemName,
+                spacerItemClass = spacerItemName,
+                settingsItemClass = settingsItemName,
+                quickLinkClickClass = quickLinkClickName,
+                sideNavHandlerClass = sideNavHandlerName,
+                longClickLambdaClass = longClickLambdaName,
+                kotlinUnitClass = kotlinUnitName,
+                mutableStateClass = mutableStateName,
+                structuralPolicyClass = structuralPolicyName,
+                painterIconClass = painterIconName,
+                resourceIconClass = resourceIconName,
+                bitmapPainterClass = bitmapPainterName,
+                androidImageBitmapClass = androidImageBitmapName,
+                iconRendererClass = iconRendererClass,
+                iconRendererMethod = iconRendererMethod,
+                folderRowLambdaClass = folderRowLambdaName,
+                composeThreadMenuClass = composeThreadMenuClass,
+                composeThreadMenuMethod = composeThreadMenuMethod,
+                threadActionItemClass = threadActionItemName,
+                threadActionEnumClass = threadActionEnumName,
+                composeMenuActionHandlerClass = composeMenuActionHandlerName,
+                threadSheetFragClass = threadSheetFragName,
+                threadSheetCollectorClass = threadSheetCollectorName,
+                autoHighCoroutineClass = autoHighCoroutineName,
+                modeSelectorDataClass = modeSelectorDataName,
+                thinkingUiModelClass = thinkingUiModelName,
+                thinkingOptionClass = thinkingOptionName,
+                thinkingSelectCoroutineClass = thinkingSelectCoroutineName,
+                coroutinesLaunchClass = coroutinesLaunchClass,
+                coroutinesLaunchMethod = coroutinesLaunchMethod,
+                usageLimitsDataClass = usageLimitsDataName,
+                gxuUsageClass = gxuUsageName,
+                quotaSuccessClass = quotaSuccessName,
+                hiltVmMapClass = hiltVmMapClass,
+                hiltVmMapMethod = hiltVmMapMethod,
+            )
+        }
+    }
+}

@@ -18,6 +18,7 @@ import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.Collections
 import java.util.Locale
 import java.util.WeakHashMap
@@ -26,23 +27,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /**
- * Native Jetpack Compose & ViewModel hooks for Google App (Robin / Gemini Android 17.80+):
- * 1. Injects native Compose `ckup("projects")` + `ckuo(NEW_SUPERPROJECT)` + `ckuv` folders +
- *    `ckuw` expanded chats directly into Gemini's SideNav `LazyColumn` (`ckwy.g` / `ckuy.b`).
- * 2. Injects native Compose "Move to project" / "Remove from project" (`ckph` / `ckpg.d` / `ckpg.e`)
- *    into SideNav V3 conversation menus (`ckvl` + `ckvk`), plus legacy `ckpp` sheets.
- * 3. Silently switches manual Chat models to High thinking level via `ModeSelectorViewModel` (`bdnp` + `bcyp`).
- * 4. Captures exact float quota & reset timestamps directly from `UsageLimitsViewModel` (`clfq` / `clgg` / `clgc`).
+ * Version-independent native Jetpack Compose & ViewModel hooks for Google App (Gemini / Robin),
+ * powered by [RobinDexResolver] (DexKit C++ auto-deobfuscation + per-version disk cache) and
+ * dynamic `Resources.getIdentifier` lookup — zero hardcoded obfuscated names or resource IDs.
  */
 object NativeRobinHooks {
     private const val TAG = "GeminiCompanion"
-    private const val MOVE_TO_PROJECT_BTN_ID = 2131430500
-    private const val REMOVE_FROM_PROJECT_BTN_ID = 2131430495
-    private const val PROJECTS_TITLE_RES_ID = 2132088725
-    private const val MOVE_TO_PROJECT_TEXT_RES_ID = 2132083510
-    private const val MOVE_TO_PROJECT_ICON_RES_ID = 2131231574
-    private const val REMOVE_FROM_PROJECT_TEXT_RES_ID = 2132083513
-    private const val REMOVE_FROM_PROJECT_ICON_RES_ID = 2131232566
+    private const val MODE_SELECTOR_VM_CLASS =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.chat.ModeSelectorViewModel"
     private const val USAGE_LIMITS_VM_CLASS =
         "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.usagelimits.UsageLimitsViewModel"
 
@@ -83,6 +75,10 @@ object NativeRobinHooks {
         private set
 
     @Volatile
+    var activeHookSummary: String = ""
+        private set
+
+    @Volatile
     var footerAccountName: String = ""
         private set
 
@@ -106,10 +102,15 @@ object NativeRobinHooks {
     private val syntheticChatTargets = ConcurrentHashMap<String, SyntheticChatTarget>()
     private val customProjectDrawableById = ConcurrentHashMap<String, Int>()
     private val composePainterIconCache = ConcurrentHashMap<Int, Any>()
+    private val resIdCache = ConcurrentHashMap<String, Int>()
+    private val instanceFieldsCache = ConcurrentHashMap<Class<*>, Array<Field>>()
+
     @Volatile
     private var isComposePainterIconHookActive: Boolean = false
+
     @Volatile
     private var lastMoveSheetRequestMs: Long = 0L
+
     private val autoHighSwitchedScopes: MutableSet<String> = Collections.synchronizedSet(HashSet())
     private val originalCkuyMap: MutableMap<Any, Any> = Collections.synchronizedMap(WeakHashMap())
     private val usageLimitsVmByActivity: MutableMap<Activity, Any> = Collections.synchronizedMap(WeakHashMap())
@@ -135,10 +136,77 @@ object NativeRobinHooks {
     @Volatile
     private var latestNewChatCkuo: Any? = null
 
+    private val unsafeInstance: Any? by lazy {
+        runCatching {
+            val unsafeClass = Class.forName("sun.misc.Unsafe")
+            unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        }.getOrNull()
+    }
+
+    private val allocateInstanceMethod: Method? by lazy {
+        runCatching {
+            unsafeInstance?.javaClass?.getMethod("allocateInstance", Class::class.java)?.apply {
+                isAccessible = true
+            }
+        }.getOrNull()
+    }
+
     /**
-     * Triggers Gemini Android's native SideNav "New chat" QuickLink (`ckvg.a(ckuo)`),
-     * closing the drawer cleanly and starting a brand-new conversation regardless of scroll position.
+     * Shallow-clones any Kotlin `data class` instance on ART without invoking its constructor,
+     * making `ThreadsIaScreenV3Args` and `SideNavUiStateV3` transforms immune to field count
+     * or constructor parameter reordering across Google App updates.
      */
+    private fun shallowClone(src: Any): Any {
+        val cls = src.javaClass
+        val alloc = allocateInstanceMethod ?: error("Unsafe.allocateInstance unavailable")
+        val copy = alloc.invoke(unsafeInstance, cls) ?: error("allocateInstance returned null for ${cls.name}")
+        val fields = instanceFieldsCache.getOrPut(cls) {
+            generateSequence<Class<*>>(cls) { it.superclass }
+                .takeWhile { it != Any::class.java }
+                .flatMap { c ->
+                    c.declaredFields.asSequence()
+                        .filter { !Modifier.isStatic(it.modifiers) }
+                        .onEach { it.isAccessible = true }
+                }
+                .toList()
+                .toTypedArray()
+        }
+        for (f in fields) {
+            when (f.type) {
+                Boolean::class.javaPrimitiveType -> f.setBoolean(copy, f.getBoolean(src))
+                Int::class.javaPrimitiveType -> f.setInt(copy, f.getInt(src))
+                Long::class.javaPrimitiveType -> f.setLong(copy, f.getLong(src))
+                Float::class.javaPrimitiveType -> f.setFloat(copy, f.getFloat(src))
+                Double::class.javaPrimitiveType -> f.setDouble(copy, f.getDouble(src))
+                Byte::class.javaPrimitiveType -> f.setByte(copy, f.getByte(src))
+                Short::class.javaPrimitiveType -> f.setShort(copy, f.getShort(src))
+                Char::class.javaPrimitiveType -> f.setChar(copy, f.getChar(src))
+                else -> f.set(copy, f.get(src))
+            }
+        }
+        return copy
+    }
+
+    private fun resolveResId(ctx: Context?, defType: String, vararg names: String): Int {
+        val c = ctx ?: return 0
+        for (name in names) {
+            val cacheKey = "$defType:$name"
+            resIdCache[cacheKey]?.let { if (it != 0) return it }
+            val id = runCatching {
+                c.resources.getIdentifier(name, defType, c.packageName)
+            }.getOrDefault(0)
+            if (id != 0) {
+                resIdCache[cacheKey] = id
+                return id
+            }
+        }
+        return 0
+    }
+
+    private fun Class<*>.instanceFieldsOfType(type: Class<*>?): List<Field> =
+        declaredFields.filter { !Modifier.isStatic(it.modifiers) && it.type == type }
+            .onEach { it.isAccessible = true }
+
     fun triggerNativeNewChat(): Boolean {
         val handler = latestQuickLinkHandler ?: return false
         val invokeMethod = latestQuickLinkInvoke ?: return false
@@ -196,14 +264,6 @@ object NativeRobinHooks {
         }
     }
 
-    /**
-     * Fetches live 5h/7d quota directly via Gemini's Hilt-injected UsageLimitsViewModel.c(Context)
-     * in the background without ever opening Settings → Usage limits:
-     * 1. Primary path: invokes Hilt's `xty.aT()` `Provider<UsageLimitsViewModel>` (`hsfw.hX()`)
-     *    captured automatically on Robin cold start.
-     * 2. Fallback path: walks active Robin Hilt Fragments' `getDefaultViewModelProviderFactory()`.
-     * The resulting `clfq` emission is automatically captured by [installQuotaHooks].
-     */
     fun triggerBackgroundQuotaRefresh(activity: Activity? = null, force: Boolean = false): Boolean {
         val now = System.currentTimeMillis()
         if (!force && now - lastQuotaRefreshAtMs < 45_000L) return true
@@ -215,8 +275,6 @@ object NativeRobinHooks {
             val vmClass = Class.forName(USAGE_LIMITS_VM_CLASS, false, cl)
 
             val vm: Any = run {
-                // 1. Prefer creating a dedicated ViewModel via the active Robin Hilt Fragment's factory
-                //    so its Hilt ViewModelLifecycle / CoroutineScope (`hwht`) stays alive permanently.
                 val fromActivity = if (activity != null) {
                     usageLimitsVmByActivity[activity] ?: run {
                         val candidates = ArrayList<Any>()
@@ -240,18 +298,18 @@ object NativeRobinHooks {
                 if (fromActivity != null) {
                     fromActivity
                 } else {
-                    // 2. Fallback / cold-start path: invoke latest active Hilt `xty.aT()` Provider (`hsfw.hX()`)
                     val provider = latestUsageLimitsProvider
                         ?: error("No Hilt Fragment or UsageLimitsViewModel provider ready yet")
                     val existing = if (cachedProviderOwner === provider) cachedProviderVm else null
                     if (existing != null) {
                         existing
                     } else {
-                        val getMethod = runCatching { provider.javaClass.getMethod("hX") }.getOrNull()
-                            ?: provider.javaClass.methods.firstOrNull { m ->
-                                m.parameterCount == 0 && m.returnType == Any::class.java && m.name != "toString" && m.name != "clone"
-                            }
-                            ?: error("No provider getter on ${provider.javaClass.name}")
+                        val getMethod = provider.javaClass.methods.firstOrNull { m ->
+                            m.parameterCount == 0 &&
+                                m.returnType == Any::class.java &&
+                                m.name != "toString" &&
+                                m.name != "clone"
+                        } ?: error("No provider getter on ${provider.javaClass.name}")
                         val created = getMethod.invoke(provider)
                             ?: error("Hilt provider returned null UsageLimitsViewModel")
                         cachedProviderOwner = provider
@@ -261,9 +319,17 @@ object NativeRobinHooks {
                 }
             }
 
-            val fetchMethod = vmClass.getMethod("c", Context::class.java)
+            val fetchMethod = vmClass.declaredMethods.first { m ->
+                !Modifier.isStatic(m.modifiers) &&
+                    m.parameterCount == 1 &&
+                    m.parameterTypes[0] == Context::class.java &&
+                    m.returnType == Void.TYPE
+            }.apply { isAccessible = true }
             fetchMethod.invoke(vm, ctx)
-            xlog(Log.INFO, "Triggered background UsageLimitsViewModel.c() refresh (force=$force, viaProvider=${latestUsageLimitsProvider != null})")
+            xlog(
+                Log.INFO,
+                "Triggered background UsageLimitsViewModel.${fetchMethod.name}(Context) refresh (force=$force, viaProvider=${latestUsageLimitsProvider != null})",
+            )
             true
         }.onFailure { t ->
             val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
@@ -303,7 +369,6 @@ object NativeRobinHooks {
     @Volatile
     var onIsTaskModeActive: (() -> Boolean)? = null
 
-    // Cached settings & projects for zero-jank Compose frame reads
     @Volatile
     private var cachedSettings: CompanionSettings? = null
 
@@ -313,7 +378,6 @@ object NativeRobinHooks {
     @Volatile
     private var lastCacheLoadMs: Long = 0L
 
-    // Host-ClassLoader Compose MutableState<Int> subscribed inside ckwy.g
     @Volatile
     private var composeRevisionState: Any? = null
 
@@ -385,97 +449,164 @@ object NativeRobinHooks {
         return byTitle.values.toList()
     }
 
-    fun install(module: XposedModule, classLoader: ClassLoader) {
+    fun install(module: XposedModule, classLoader: ClassLoader, processName: String = "") {
         xposedRef = module
-        if (!sideNavInstalled.get()) installSideNavHooks(module, classLoader)
-        if (!composeMenuInstalled.get()) installComposeThreadMenuHooks(module, classLoader)
-        if (!threadSheetInstalled.get()) installThreadSheetHooks(module, classLoader)
-        if (!autoHighInstalled.get()) installAutoHighHooks(module, classLoader)
-        if (!quotaInstalled.get()) installQuotaHooks(module, classLoader)
+        if (!RobinDexResolver.isRobinEligibleProcess(processName)) return
+        val ctx = appContext ?: return
+        if (sideNavInstalled.get() && composeMenuInstalled.get() && threadSheetInstalled.get() &&
+            autoHighInstalled.get() && quotaInstalled.get()
+        ) {
+            return
+        }
+
+        val map = RobinDexResolver.resolveOrScan(ctx, classLoader, ::xlog) ?: return
+        if (!sideNavInstalled.get()) installSideNavHooks(module, classLoader, map)
+        if (!composeMenuInstalled.get()) installComposeThreadMenuHooks(module, classLoader, map)
+        if (!threadSheetInstalled.get()) installThreadSheetHooks(module, classLoader, map)
+        if (!autoHighInstalled.get()) installAutoHighHooks(module, classLoader, map)
+        if (!quotaInstalled.get()) installQuotaHooks(module, classLoader, map)
+
+        val okCount = listOf(
+            sideNavInstalled.get(),
+            composeMenuInstalled.get(),
+            threadSheetInstalled.get(),
+            autoHighInstalled.get(),
+            quotaInstalled.get(),
+        ).count { it }
+        activeHookSummary = "DexKit $okCount/5 (${map.hostVersionName})"
     }
 
-    private fun installSideNavHooks(module: XposedModule, cl: ClassLoader) {
-        runCatching {
-            val ckwyClass = Class.forName("clpm", false, cl)
-            val ckvqClass = Class.forName("cloc", false, cl)
-            val ckuyClass = Class.forName("clnj", false, cl)
-            val ckupClass = Class.forName("clna", false, cl)
-            val ckuoClass = Class.forName("clmz", false, cl)
-            val ckunClass = Class.forName("clmy", false, cl)
-            val ckuvClass = Class.forName("clng", false, cl)
-            val ckuwClass = Class.forName("clnh", false, cl)
-            val ckutClass = Class.forName("clne", false, cl)
-            val ckurClass = Class.forName("clnc", false, cl)
-            val gtakClass = Class.forName("guxr", false, cl)
-            val gtglClass = Class.forName("gvdr", false, cl)
-            val hvudClass = Class.forName("hxsm", false, cl)
-            val hvudUnit = hvudClass.getDeclaredField("a").apply { isAccessible = true }.get(null)
+    private fun findStateGetterMethod(mutableStateClass: Class<*>): Method? {
+        val visited = HashSet<Class<*>>()
+        val queue = ArrayDeque<Class<*>>()
+        var cur: Class<*>? = mutableStateClass
+        while (cur != null && cur != Any::class.java) {
+            cur.interfaces.forEach { queue.add(it) }
+            cur = cur.superclass
+        }
+        var stateIfaceMethod: Method? = null
+        while (queue.isNotEmpty()) {
+            val iface = queue.removeFirst()
+            if (!visited.add(iface)) continue
+            iface.interfaces.forEach { queue.add(it) }
+            val nonStatic = iface.declaredMethods.filter { !Modifier.isStatic(it.modifiers) && !it.isDefault }
+            if (nonStatic.size == 1 && nonStatic[0].parameterCount == 0 && nonStatic[0].returnType == Any::class.java) {
+                stateIfaceMethod = nonStatic[0]
+            }
+        }
+        if (stateIfaceMethod != null) {
+            return runCatching { mutableStateClass.getMethod(stateIfaceMethod.name).apply { isAccessible = true } }.getOrNull()
+        }
+        return mutableStateClass.declaredMethods.firstOrNull {
+            !Modifier.isStatic(it.modifiers) && it.parameterCount == 0 && it.returnType == Any::class.java
+        }?.apply { isAccessible = true }
+    }
 
-            // Compose MutableState in Google App's ClassLoader for instant recomposition
-            runCatching {
-                val hviClass = Class.forName("hvn", false, cl)
-                val hwbClass = Class.forName("hwg", false, cl)
-                val structuralPolicy = hwbClass.getDeclaredField("a").apply { isAccessible = true }.get(null)
-                val ctor = hviClass.declaredConstructors.first { it.parameterCount == 2 }.apply { isAccessible = true }
-                val stateObj = ctor.newInstance(Integer.valueOf(0), structuralPolicy)
-                val getter = hviClass.getMethod("dE").apply { isAccessible = true }
-                val setter = hviClass.getMethod("j", Any::class.java).apply { isAccessible = true }
-                composeRevisionState = stateObj
-                stateGetMethod = getter
-                stateSetMethod = setter
-                xlog(Log.INFO, "Initialized Compose MutableState recomposition bridge")
-            }.onFailure { t ->
-                xlog(Log.WARN, "Compose MutableState bridge unavailable: ${t.javaClass.simpleName}: ${t.message}")
+    private fun installSideNavHooks(module: XposedModule, cl: ClassLoader, map: RobinHookMap) {
+        runCatching {
+            val ckwyClass = Class.forName(map.sideNavComposeClass, false, cl)
+            val ckvqClass = Class.forName(map.screenArgsClass, false, cl)
+            val ckuyClass = Class.forName(map.uiStateClass, false, cl)
+            val ckupClass = Class.forName(map.sectionHeaderClass, false, cl)
+            val ckuoClass = Class.forName(map.quickLinkClass, false, cl)
+            val ckunClass = Class.forName(map.quickLinkEnumClass, false, cl)
+            val ckuvClass = Class.forName(map.folderItemClass, false, cl)
+            val ckuwClass = Class.forName(map.threadItemClass, false, cl)
+            val ckutClass = map.spacerItemClass.takeIf { it.isNotEmpty() }?.let { Class.forName(it, false, cl) }
+            val ckurClass = map.settingsItemClass.takeIf { it.isNotEmpty() }?.let { Class.forName(it, false, cl) }
+            val hvudClass = Class.forName(map.kotlinUnitClass, false, cl)
+            val hvudUnit = hvudClass.declaredFields.first {
+                Modifier.isStatic(it.modifiers) && it.type == hvudClass
+            }.apply { isAccessible = true }.get(null)
+
+            // Compose MutableState<Int> in host ClassLoader for instant recomposition
+            if (map.mutableStateClass.isNotEmpty() && map.structuralPolicyClass.isNotEmpty()) {
+                runCatching {
+                    val hviClass = Class.forName(map.mutableStateClass, false, cl)
+                    val hwbClass = Class.forName(map.structuralPolicyClass, false, cl)
+                    val structuralPolicy = hwbClass.declaredFields.first {
+                        Modifier.isStatic(it.modifiers) && it.type == hwbClass
+                    }.apply { isAccessible = true }.get(null)
+                    val ctor = hviClass.declaredConstructors.first { it.parameterCount == 2 }.apply { isAccessible = true }
+                    val stateObj = ctor.newInstance(Integer.valueOf(0), structuralPolicy)
+                    val getter = findStateGetterMethod(hviClass)
+                    val setter = hviClass.declaredMethods.first {
+                        !Modifier.isStatic(it.modifiers) &&
+                            it.parameterCount == 1 &&
+                            it.parameterTypes[0] == Any::class.java &&
+                            it.returnType == Void.TYPE
+                    }.apply { isAccessible = true }
+                    if (getter != null) {
+                        composeRevisionState = stateObj
+                        stateGetMethod = getter
+                        stateSetMethod = setter
+                        xlog(Log.INFO, "Initialized Compose MutableState recomposition bridge (${hviClass.name}.${getter.name}/${setter.name})")
+                    }
+                }.onFailure { t ->
+                    xlog(Log.WARN, "Compose MutableState bridge unavailable: ${t.javaClass.simpleName}: ${t.message}")
+                }
             }
 
-            val ckvqFieldA = ckvqClass.getDeclaredField("a").apply { isAccessible = true }
-            val ckvqCtor = ckvqClass.declaredConstructors.first { it.parameterCount == 36 }.apply { isAccessible = true }
-            val ckvqParamFieldNames = arrayOf(
-                "a", "b", "c", "d", "e", "f", "g", "h", "i", "j",
-                "k", "l", "m", "n", "o", "p", "q", "r", "s", "t",
-                "u", "v", "w", "x", "z", "A", "B", "C", "D", "E",
-                "F", "G", "H", "I", "K", "J",
-            )
-            val ckvqOrderedFields: Array<Field> = ckvqParamFieldNames.map { name ->
-                ckvqClass.getDeclaredField(name).apply { isAccessible = true }
-            }.toTypedArray()
+            val ckvqUiStateField = ckvqClass.instanceFieldsOfType(ckuyClass).first()
+            val ckvqAllInstanceFields = ckvqClass.declaredFields
+                .filter { !Modifier.isStatic(it.modifiers) }
+                .onEach { it.isAccessible = true }
 
-            val ckuyParamFieldNames = arrayOf("a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p")
-            val ckuyOrderedFields: Array<Field> = ckuyParamFieldNames.map { name ->
-                ckuyClass.getDeclaredField(name).apply { isAccessible = true }
-            }.toTypedArray()
-            val ckuyCtor = ckuyClass.declaredConstructors.first { it.parameterCount == 16 }.apply { isAccessible = true }
+            val ckuyListFields = ckuyClass.instanceFieldsOfType(List::class.java)
+            require(ckuyListFields.size >= 3) { "Expected >=3 List fields on ${ckuyClass.name}, got ${ckuyListFields.size}" }
+            val ckuyHeaderField = ckuyListFields[0]
+            val ckuyBodyField = ckuyListFields[1]
+            val ckuyFooterField = ckuyListFields[2]
 
-            val ckupFieldA = ckupClass.getDeclaredField("a").apply { isAccessible = true }
-            val ckupFieldB = ckupClass.getDeclaredField("b").apply { isAccessible = true }
-            val ckupFieldD = ckupClass.getDeclaredField("d").apply { isAccessible = true }
-            val ckupCtor7 = ckupClass.declaredConstructors.first { it.parameterCount == 7 }.apply { isAccessible = true }
+            val ckupIdField = ckupClass.instanceFieldsOfType(String::class.java).first()
+            val ckupTextResField = ckupClass.instanceFieldsOfType(Int::class.javaPrimitiveType).first()
+            val ckupChildrenField = ckupClass.instanceFieldsOfType(List::class.java).first()
+            val ckupBoolFields = ckupClass.instanceFieldsOfType(Boolean::class.javaPrimitiveType)
+            val ckupCtor7 = ckupClass.declaredConstructors.firstOrNull {
+                it.parameterCount == 7 &&
+                    it.parameterTypes[0] == String::class.java &&
+                    it.parameterTypes[1] == Int::class.javaPrimitiveType
+            }?.apply { isAccessible = true }
 
-            // clmy.q = NEW_SUPERPROJECT ("+ New project")
-            val newProjectEnum = ckunClass.getDeclaredField("q").apply { isAccessible = true }.get(null)
-            val ckuoCtor12 = ckuoClass.declaredConstructors.first {
-                it.parameterCount == 12 && it.parameterTypes[0] == ckunClass && it.parameterTypes[7] != String::class.java
-            }.apply { isAccessible = true }
-            val ckuoFieldA = ckuoClass.getDeclaredField("a").apply { isAccessible = true }
-            val ckvgClassRef = runCatching { Class.forName("clnp", false, cl) }.getOrNull()
+            val newProjectEnum = ckunClass.enumConstants?.firstOrNull { (it as? Enum<*>)?.name == "NEW_SUPERPROJECT" }
+                ?: error("NEW_SUPERPROJECT enum constant missing on ${ckunClass.name}")
+            val newChatEnum = ckunClass.enumConstants?.firstOrNull { (it as? Enum<*>)?.name == "NEW_CHAT" }
+
+            val ckuoTypeField = ckuoClass.instanceFieldsOfType(ckunClass).first()
+            val ckuoBoolFields = ckuoClass.instanceFieldsOfType(Boolean::class.javaPrimitiveType)
+            val ckuoCtor12 = ckuoClass.declaredConstructors.firstOrNull {
+                it.parameterCount == 12 &&
+                    it.parameterTypes[0] == ckunClass &&
+                    it.parameterTypes[7] != String::class.java
+            }?.apply { isAccessible = true }
+
+            val ckvgClassRef = map.quickLinkClickClass.takeIf { it.isNotEmpty() }?.let {
+                runCatching { Class.forName(it, false, cl) }.getOrNull()
+            }
             val ckvgInvokeRef = ckvgClassRef?.declaredMethods?.firstOrNull {
-                it.name == "a" && it.parameterCount == 1
+                !Modifier.isStatic(it.modifiers) && it.parameterCount == 1 && !it.isBridge && !it.isSynthetic
             }?.apply { isAccessible = true }
             if (ckvgInvokeRef != null) {
                 latestQuickLinkInvoke = ckvgInvokeRef
             }
 
-            val ckuvCtor = ckuvClass.declaredConstructors.first { it.parameterCount == 4 }.apply { isAccessible = true }
-            val ckuvFieldB = ckuvClass.getDeclaredField("b").apply { isAccessible = true }
+            val ckuvCtor = ckuvClass.declaredConstructors.first {
+                it.parameterCount == 4 && it.parameterTypes[0] == Boolean::class.javaPrimitiveType
+            }.apply { isAccessible = true }
+            val gtakClass = ckuvCtor.parameterTypes[1]
+            val ckuvFieldB = ckuvClass.instanceFieldsOfType(gtakClass).first()
 
-            val ckuwCtor = ckuwClass.declaredConstructors.first { it.parameterCount == 6 }.apply { isAccessible = true }
-            val ckuwFieldA = ckuwClass.getDeclaredField("a").apply { isAccessible = true }
-            val ckuwFieldB = ckuwClass.getDeclaredField("b").apply { isAccessible = true }
+            val ckuwCtor = ckuwClass.declaredConstructors.first {
+                it.parameterCount == 6 && it.parameterTypes[0] == Boolean::class.javaPrimitiveType
+            }.apply { isAccessible = true }
+            val gtglClass = ckuwCtor.parameterTypes[1]
+            val ckuwFieldA = ckuwClass.instanceFieldsOfType(Boolean::class.javaPrimitiveType).first()
+            val ckuwFieldB = ckuwClass.instanceFieldsOfType(gtglClass).first()
 
-            val ckurFieldA = ckurClass.getDeclaredField("a").apply { isAccessible = true }
-            val ckurFieldC = ckurClass.getDeclaredField("c").apply { isAccessible = true }
+            val ckurStringFields = ckurClass?.instanceFieldsOfType(String::class.java).orEmpty()
 
             fun obtainSpacer(existingBody: List<Any?>): Any? {
+                if (ckutClass == null) return null
                 existingBody.firstOrNull { it != null && it.javaClass == ckutClass }?.let { return it }
                 return runCatching {
                     val c1 = ckutClass.declaredConstructors.firstOrNull {
@@ -491,21 +622,29 @@ object NativeRobinHooks {
                 }.getOrNull()
             }
 
-            // Protobuf builders for gtak and gtgl
-            val gtakDefault = gtakClass.getDeclaredField("a").apply { isAccessible = true }.get(null)
+            // Protobuf builders for ClientProject (gtakClass) and Conversation (gtglClass)
+            val gtakDefault = gtakClass.declaredFields.first {
+                Modifier.isStatic(it.modifiers) && it.type == gtakClass
+            }.apply { isAccessible = true }.get(null)
             val gtakCreateBuilder = gtakClass.getMethod("createBuilder")
-            val gtakFieldB = runCatching { gtakClass.getDeclaredField("b").apply { isAccessible = true } }.getOrNull()
-            val gtakFieldC = gtakClass.getDeclaredField("c").apply { isAccessible = true }
-            val gtakFieldD = gtakClass.getDeclaredField("d").apply { isAccessible = true }
-            val gtakFieldJ = runCatching { gtakClass.getDeclaredField("j").apply { isAccessible = true } }.getOrNull()
-            val gtakFieldL = runCatching { gtakClass.getDeclaredField("l").apply { isAccessible = true } }.getOrNull()
+            val gtakIntFields = gtakClass.instanceFieldsOfType(Int::class.javaPrimitiveType)
+            val gtakStrFields = gtakClass.instanceFieldsOfType(String::class.java)
+            val gtakBoolFields = gtakClass.instanceFieldsOfType(Boolean::class.javaPrimitiveType)
+            val gtakBitField0 = gtakIntFields.getOrNull(0)
+            val gtakIdField = gtakStrFields[0]
+            val gtakTitleField = gtakStrFields[1]
+            val gtakUnreadField = gtakBoolFields.getOrNull(0)
+            val gtakIconIdField = gtakIntFields.getOrNull(1)
 
-            val gtglDefault = gtglClass.getDeclaredField("a").apply { isAccessible = true }.get(null)
+            val gtglDefault = gtglClass.declaredFields.first {
+                Modifier.isStatic(it.modifiers) && it.type == gtglClass
+            }.apply { isAccessible = true }.get(null)
             val gtglCreateBuilder = gtglClass.getMethod("createBuilder")
             val gtglToBuilder = gtglClass.getMethod("toBuilder")
-            val gtglFieldB = runCatching { gtglClass.getDeclaredField("b").apply { isAccessible = true } }.getOrNull()
-            val gtglFieldE = gtglClass.getDeclaredField("e").apply { isAccessible = true }
-            val gtglFieldF = gtglClass.getDeclaredField("f").apply { isAccessible = true }
+            val gtglBitField0 = gtglClass.instanceFieldsOfType(Int::class.javaPrimitiveType).firstOrNull()
+            val gtglStrFields = gtglClass.instanceFieldsOfType(String::class.java)
+            val gtglIdField = gtglStrFields[0]
+            val gtglTitleField = gtglStrFields[1]
 
             fun buildGtak(id: String, displayTitle: String, iconId: Int): Any {
                 val builder = gtakCreateBuilder.invoke(gtakDefault)!!
@@ -516,11 +655,11 @@ object NativeRobinHooks {
                     .first()
                 instField.isAccessible = true
                 val inst = instField.get(builder)
-                gtakFieldC.set(inst, id)
-                gtakFieldD.set(inst, displayTitle)
-                gtakFieldJ?.setBoolean(inst, false)
-                gtakFieldL?.setInt(inst, iconId)
-                gtakFieldB?.setInt(inst, gtakFieldB.getInt(inst) or 0xFFF)
+                gtakIdField.set(inst, id)
+                gtakTitleField.set(inst, displayTitle)
+                gtakUnreadField?.setBoolean(inst, false)
+                gtakIconIdField?.setInt(inst, iconId)
+                gtakBitField0?.setInt(inst, gtakBitField0.getInt(inst) or 0xFFF)
                 return builderClass.getMethod("build").invoke(builder)!!
             }
 
@@ -537,13 +676,63 @@ object NativeRobinHooks {
                     .first()
                 instField.isAccessible = true
                 val inst = instField.get(builder)
-                gtglFieldE.set(inst, threadId)
-                gtglFieldF.set(inst, title)
-                gtglFieldB?.setInt(inst, gtglFieldB.getInt(inst) or 0x7)
+                gtglIdField.set(inst, threadId)
+                gtglTitleField.set(inst, title)
+                gtglBitField0?.setInt(inst, gtglBitField0.getInt(inst) or 0x7)
                 return builderClass.getMethod("build").invoke(builder)!!
             }
 
-            // 1. Hook clpm.f(cloc, hpd, int)
+            fun buildQuickLink(enumVal: Any, templateItem: Any?): Any {
+                if (ckuoCtor12 != null) {
+                    runCatching {
+                        return ckuoCtor12.newInstance(
+                            enumVal,
+                            false, true, false, false, false, false,
+                            null, null, null, null, 1,
+                        )
+                    }
+                }
+                if (templateItem != null) {
+                    val cloned = shallowClone(templateItem)
+                    ckuoTypeField.set(cloned, enumVal)
+                    ckuoBoolFields.forEachIndexed { idx, f -> f.setBoolean(cloned, idx == 1) }
+                    return cloned
+                }
+                error("Cannot instantiate QuickLink (${ckuoClass.name})")
+            }
+
+            fun buildProjectsSectionHeader(
+                titleResId: Int,
+                collapsed: Boolean,
+                children: List<Any>,
+                templateHeader: Any?,
+            ): Any {
+                if (ckupCtor7 != null) {
+                    runCatching {
+                        return ckupCtor7.newInstance(
+                            "projects",
+                            titleResId,
+                            collapsed,
+                            children,
+                            null,
+                            emptyList<Any>(),
+                            false,
+                        )
+                    }
+                }
+                if (templateHeader != null) {
+                    val cloned = shallowClone(templateHeader)
+                    ckupIdField.set(cloned, "projects")
+                    ckupTextResField.setInt(cloned, titleResId)
+                    ckupChildrenField.set(cloned, children)
+                    if (ckupBoolFields.isNotEmpty()) ckupBoolFields[0].setBoolean(cloned, collapsed)
+                    if (ckupBoolFields.size >= 2) ckupBoolFields[1].setBoolean(cloned, false)
+                    return cloned
+                }
+                error("Cannot instantiate SectionHeader (${ckupClass.name})")
+            }
+
+            // 1. Hook SideNav screen entry point `(ThreadsIaScreenV3Args, Composer, int)`
             val gMethod = ckwyClass.declaredMethods.first {
                 it.parameterCount == 3 && it.parameterTypes[0] == ckvqClass
             }.apply { isAccessible = true }
@@ -558,12 +747,12 @@ object NativeRobinHooks {
                     }
 
                     val origCkvq = chain.getArg(0) ?: return@intercept chain.proceed()
-                    val inCkuy = ckvqFieldA.get(origCkvq) ?: return@intercept chain.proceed()
+                    val inCkuy = ckvqUiStateField.get(origCkvq) ?: return@intercept chain.proceed()
                     val origCkuy = originalCkuyMap[inCkuy] ?: inCkuy
 
                     runCatching {
                         if (ckvgClassRef != null) {
-                            for (f in ckvqOrderedFields) {
+                            for (f in ckvqAllInstanceFields) {
                                 val v = f.get(origCkvq)
                                 if (v != null && ckvgClassRef.isInstance(v)) {
                                     latestQuickLinkHandler = v
@@ -573,52 +762,41 @@ object NativeRobinHooks {
                         }
 
                         @Suppress("UNCHECKED_CAST")
-                        val topLinks = ckuyOrderedFields[0].get(origCkuy) as? List<Any?> ?: emptyList()
+                        val topLinks = ckuyHeaderField.get(origCkuy) as? List<Any?> ?: emptyList()
                         @Suppress("UNCHECKED_CAST")
-                        val bodyList = ckuyOrderedFields[1].get(origCkuy) as? List<Any?> ?: emptyList()
+                        val bodyList = ckuyBodyField.get(origCkuy) as? List<Any?> ?: emptyList()
 
                         val allLinks = topLinks + bodyList
+                        val anyQuickLinkTemplate = allLinks.firstOrNull { it != null && it.javaClass == ckuoClass }
                         val foundNewChat = allLinks.firstOrNull { item ->
                             if (item == null || item.javaClass != ckuoClass) return@firstOrNull false
-                            val eName = ((ckuoFieldA.get(item) as? Enum<*>)?.name ?: "").uppercase(Locale.US)
+                            val eName = ((ckuoTypeField.get(item) as? Enum<*>)?.name ?: "").uppercase(Locale.US)
                             eName == "NEW_CHAT" || (eName.contains("NEW") && eName.contains("CHAT"))
-                        } ?: runCatching {
-                            val newChatEnum = ckunClass.enumConstants?.firstOrNull { c ->
-                                val n = (c as? Enum<*>)?.name?.uppercase(Locale.US).orEmpty()
-                                n == "NEW_CHAT" || (n.contains("NEW") && n.contains("CHAT"))
-                            }
-                            if (newChatEnum != null) {
-                                ckuoCtor12.newInstance(
-                                    newChatEnum,
-                                    false, true, false, false, false, false,
-                                    null, null, null, null, 1,
-                                )
-                            } else {
-                                null
-                            }
-                        }.getOrNull()
+                        } ?: newChatEnum?.let { runCatching { buildQuickLink(it, anyQuickLinkTemplate) }.getOrNull() }
                         if (foundNewChat != null) {
                             latestNewChatCkuo = foundNewChat
                         }
 
-                        @Suppress("UNCHECKED_CAST")
-                        val footerList = ckuyOrderedFields[2].get(origCkuy) as? List<Any?>
-                        footerList?.firstOrNull { it != null && it.javaClass == ckurClass }?.let { ckur ->
-                            footerTierLabel = (ckurFieldA.get(ckur) as? String).orEmpty().trim()
-                            footerAccountName = (ckurFieldC.get(ckur) as? String).orEmpty().trim()
+                        if (ckurClass != null && ckurStringFields.size >= 2) {
+                            @Suppress("UNCHECKED_CAST")
+                            val footerList = ckuyFooterField.get(origCkuy) as? List<Any?>
+                            footerList?.firstOrNull { it != null && it.javaClass == ckurClass }?.let { ckur ->
+                                footerTierLabel = (ckurStringFields[0].get(ckur) as? String).orEmpty().trim()
+                                footerAccountName = (ckurStringFields[1].get(ckur) as? String).orEmpty().trim()
+                            }
                         }
 
                         val recentsHeader = bodyList.firstOrNull {
-                            it != null && it.javaClass == ckupClass && ckupFieldA.get(it) == "recents"
+                            it != null && it.javaClass == ckupClass && ckupIdField.get(it) == "recents"
                         }
                         if (recentsHeader != null) {
                             @Suppress("UNCHECKED_CAST")
-                            val recChildren = ckupFieldD.get(recentsHeader) as? List<Any?> ?: emptyList()
+                            val recChildren = ckupChildrenField.get(recentsHeader) as? List<Any?> ?: emptyList()
                             for (child in recChildren) {
                                 if (child != null && child.javaClass == ckuwClass) {
                                     val gtgl = ckuwFieldB.get(child) ?: continue
-                                    val rawE = (gtglFieldE.get(gtgl) as? String)?.trim().orEmpty()
-                                    val title = (gtglFieldF.get(gtgl) as? String)?.trim().orEmpty()
+                                    val rawE = (gtglIdField.get(gtgl) as? String)?.trim().orEmpty()
+                                    val title = (gtglTitleField.get(gtgl) as? String)?.trim().orEmpty()
                                     if (rawE.isEmpty() || rawE.startsWith("gxu_item::")) continue
                                     if (rawE.startsWith("c_")) observedThreadIdPrefix = "c_"
                                     else if (!rawE.contains(":")) observedThreadIdPrefix = ""
@@ -639,30 +817,15 @@ object NativeRobinHooks {
                         val (settings, projState) = pair
                         if (!settings.enabled || !settings.projectsEnabled) {
                             if (inCkuy !== origCkuy) {
-                                val restoredArgs = Array(ckvqOrderedFields.size) { i ->
-                                    if (i == 0) origCkuy else ckvqOrderedFields[i].get(origCkvq)
-                                }
-                                return@intercept chain.proceed(arrayOf(ckvqCtor.newInstance(*restoredArgs), chain.getArg(1), chain.getArg(2)))
+                                val restoredCkvq = shallowClone(origCkvq)
+                                ckvqUiStateField.set(restoredCkvq, origCkuy)
+                                return@intercept chain.proceed(arrayOf(restoredCkvq, chain.getArg(1), chain.getArg(2)))
                             }
                             return@runCatching
                         }
 
                         val projectChildren = ArrayList<Any>()
-                        val newProjQuickLink = ckuoCtor12.newInstance(
-                            newProjectEnum,
-                            false, // isSelected
-                            true,  // isEnabled
-                            false, // hasUnread
-                            false, // shouldShowNotebooksSplash
-                            false, // showNewBadge
-                            false, // showSoftBadge
-                            null,  // badgeElementId
-                            null,  // label
-                            null,  // titleOverride
-                            null,  // upsellData
-                            1,     // INLINE
-                        )
-                        projectChildren.add(newProjQuickLink)
+                        projectChildren.add(buildQuickLink(newProjectEnum, foundNewChat ?: anyQuickLinkTemplate))
 
                         for (proj in projState.projects) {
                             val label = if (proj.items.isNotEmpty()) {
@@ -709,46 +872,36 @@ object NativeRobinHooks {
                             }
                         }
 
-                        val ctx = appContext
-                        val namedProjectsResId = ctx?.resources?.getIdentifier(
-                            "assistant_robin_side_nav_projects_title",
+                        val anySectionTemplate = bodyList.firstOrNull { it != null && it.javaClass == ckupClass }
+                        val resolvedProjectsTitleResId = resolveResId(
+                            appContext,
                             "string",
-                            ctx.packageName,
-                        )?.takeIf { it != 0 }
-                            ?: ctx?.resources?.getIdentifier(
-                                "assistant_robin_side_nav_superprojects_title",
-                                "string",
-                                ctx.packageName,
-                            )?.takeIf { it != 0 }
-                        val titleResId = namedProjectsResId
-                            ?: if (ctx != null && runCatching { ctx.getString(PROJECTS_TITLE_RES_ID).equals("Projects", ignoreCase = true) }.getOrDefault(false)) {
-                                PROJECTS_TITLE_RES_ID
-                            } else {
-                                bodyList.firstOrNull { it != null && it.javaClass == ckupClass && ckupFieldA.get(it) == "notebooks" }
-                                    ?.let { ckupFieldB.getInt(it) } ?: PROJECTS_TITLE_RES_ID
-                            }
+                            "assistant_robin_threads_ia_section_header_superprojects",
+                            "assistant_robin_threads_ia_section_header_projects",
+                            "assistant_robin_side_nav_projects_title",
+                            "assistant_robin_side_nav_superprojects_title",
+                        ).takeIf { it != 0 }
+                            ?: anySectionTemplate?.let { ckupTextResField.getInt(it) }
+                            ?: 0
 
-                        val projectsHeader = ckupCtor7.newInstance(
-                            "projects",
-                            titleResId,
-                            projState.sectionCollapsed,
-                            projectChildren,
-                            null,
-                            emptyList<Any>(),
-                            false,
+                        val projectsHeader = buildProjectsSectionHeader(
+                            titleResId = resolvedProjectsTitleResId,
+                            collapsed = projState.sectionCollapsed,
+                            children = projectChildren,
+                            templateHeader = anySectionTemplate,
                         )
 
                         val spacer = obtainSpacer(bodyList)
                         val newBody = ArrayList<Any?>()
                         var inserted = false
                         val nbIdx = bodyList.indexOfFirst {
-                            it != null && it.javaClass == ckupClass && ckupFieldA.get(it) == "notebooks"
+                            it != null && it.javaClass == ckupClass && ckupIdField.get(it) == "notebooks"
                         }
 
                         if (nbIdx >= 0) {
                             for (idx in bodyList.indices) {
                                 val item = bodyList[idx]
-                                if (item != null && item.javaClass == ckupClass && ckupFieldA.get(item) == "projects") {
+                                if (item != null && item.javaClass == ckupClass && ckupIdField.get(item) == "projects") {
                                     continue
                                 }
                                 if (idx == nbIdx) {
@@ -766,11 +919,11 @@ object NativeRobinHooks {
                             }
                         } else {
                             val recIdx = bodyList.indexOfFirst {
-                                it != null && it.javaClass == ckupClass && ckupFieldA.get(it) == "recents"
+                                it != null && it.javaClass == ckupClass && ckupIdField.get(it) == "recents"
                             }
                             for (idx in bodyList.indices) {
                                 val item = bodyList[idx]
-                                if (item != null && item.javaClass == ckupClass && ckupFieldA.get(item) == "projects") {
+                                if (item != null && item.javaClass == ckupClass && ckupIdField.get(item) == "projects") {
                                     continue
                                 }
                                 if (!inserted && idx == recIdx) {
@@ -786,60 +939,57 @@ object NativeRobinHooks {
                             }
                         }
 
-                        val ckuyArgs = Array(ckuyOrderedFields.size) { i ->
-                            if (i == 1) newBody else ckuyOrderedFields[i].get(origCkuy)
-                        }
-                        val newCkuy = ckuyCtor.newInstance(*ckuyArgs)
+                        val newCkuy = shallowClone(origCkuy)
+                        ckuyBodyField.set(newCkuy, newBody)
                         originalCkuyMap[newCkuy] = origCkuy
-                        val ckvqArgs = Array(ckvqOrderedFields.size) { i ->
-                            if (i == 0) newCkuy else ckvqOrderedFields[i].get(origCkvq)
-                        }
-                        val newCkvq = ckvqCtor.newInstance(*ckvqArgs)
+
+                        val newCkvq = shallowClone(origCkvq)
+                        ckvqUiStateField.set(newCkvq, newCkuy)
                         return@intercept chain.proceed(arrayOf(newCkvq, chain.getArg(1), chain.getArg(2)))
                     }.onFailure { t ->
-                        xlog(Log.ERROR, "ckwy.g transform error: ${t.javaClass.simpleName}: ${t.message}", t)
+                        xlog(Log.ERROR, "SideNav transform error: ${t.javaClass.simpleName}: ${t.message}", t)
                     }
 
                     chain.proceed()
                 }
 
-            // 2. Hook clnp.a(Object) -> QuickLink click ("+ New project")
-            runCatching {
-                val ckvgClass = Class.forName("clnp", false, cl)
-                val ckvgInvoke = ckvgClass.declaredMethods.first { it.name == "a" && it.parameterCount == 1 }.apply {
-                    isAccessible = true
-                }
-                module.hook(ckvgInvoke)
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept { chain ->
-                        val arg = chain.getArg(0)
-                        if (arg != null && arg.javaClass == ckuoClass) {
-                            val enumVal = ckuoFieldA.get(arg)
-                            val enumName = (enumVal as? Enum<*>)?.name ?: enumVal?.toString()
-                            if (enumName == "NEW_SUPERPROJECT" || enumVal === newProjectEnum) {
-                                val pair = ensureFreshCache()
-                                if (pair?.first?.enabled == true && pair.first.projectsEnabled) {
-                                    mainHandler.post { onNewProjectClicked?.invoke() }
-                                    return@intercept hvudUnit
+            // 2. Hook QuickLink click ("+ New project")
+            if (ckvgInvokeRef != null) {
+                runCatching {
+                    module.hook(ckvgInvokeRef)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val arg = chain.getArg(0)
+                            if (arg != null && arg.javaClass == ckuoClass) {
+                                val enumVal = ckuoTypeField.get(arg)
+                                val enumName = (enumVal as? Enum<*>)?.name ?: enumVal?.toString()
+                                if (enumName == "NEW_SUPERPROJECT" || enumVal === newProjectEnum) {
+                                    val pair = ensureFreshCache()
+                                    if (pair?.first?.enabled == true && pair.first.projectsEnabled) {
+                                        mainHandler.post { onNewProjectClicked?.invoke() }
+                                        return@intercept hvudUnit
+                                    }
                                 }
                             }
+                            chain.proceed()
                         }
-                        chain.proceed()
-                    }
-            }.onFailure { t ->
-                xlog(Log.WARN, "clnp.a hook skipped: ${t.message}")
+                }.onFailure { t ->
+                    xlog(Log.WARN, "QuickLink click hook skipped: ${t.message}")
+                }
             }
 
-            // 3. Hook cllx.i(guxr, boolean) -> Project folder tap & cllx.j(gvdr, boolean) -> Expanded chat tap
-            val cktmClass = Class.forName("cllx", false, cl)
-            val cktmG = cktmClass.declaredMethods.first {
-                it.parameterCount == 2 && it.parameterTypes[0] == gtakClass && it.parameterTypes[1] == Boolean::class.javaPrimitiveType
+            // 3. Hook SideNavActionHandler: folder tap, chat tap, and conversation long-press
+            val cktmClass = Class.forName(map.sideNavHandlerClass, false, cl)
+            val cktmFolderTap = cktmClass.declaredMethods.first {
+                it.parameterCount == 2 &&
+                    it.parameterTypes[0] == gtakClass &&
+                    it.parameterTypes[1] == Boolean::class.javaPrimitiveType
             }.apply { isAccessible = true }
-            module.hook(cktmG)
+            module.hook(cktmFolderTap)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
                     val gtak = chain.getArg(0)
-                    val id = if (gtak != null) gtakFieldC.get(gtak) as? String else null
+                    val id = if (gtak != null) gtakIdField.get(gtak) as? String else null
                     if (id != null && id.startsWith("gxu_proj_")) {
                         val projId = id.removePrefix("gxu_proj_")
                         mainHandler.post { onProjectFolderClicked?.invoke(projId) }
@@ -848,14 +998,16 @@ object NativeRobinHooks {
                     chain.proceed()
                 }
 
-            val cktmH = cktmClass.declaredMethods.first {
-                it.parameterCount == 2 && it.parameterTypes[0] == gtglClass && it.parameterTypes[1] == Boolean::class.javaPrimitiveType
+            val cktmChatTap = cktmClass.declaredMethods.first {
+                it.parameterCount == 2 &&
+                    it.parameterTypes[0] == gtglClass &&
+                    it.parameterTypes[1] == Boolean::class.javaPrimitiveType
             }.apply { isAccessible = true }
-            module.hook(cktmH)
+            module.hook(cktmChatTap)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
                     val gtgl = chain.getArg(0)
-                    val rawE = if (gtgl != null) gtglFieldE.get(gtgl) as? String else null
+                    val rawE = if (gtgl != null) gtglIdField.get(gtgl) as? String else null
                     if (rawE != null && rawE.startsWith("gxu_item::")) {
                         val target = syntheticChatTargets[rawE]
                         if (target != null) {
@@ -881,18 +1033,17 @@ object NativeRobinHooks {
                     chain.proceed()
                 }
 
-            // 3b. Hook cllx.l(gvdr) -> Conversation long-press sheet opener (unwraps synthetic Project items & records target)
-            val cktmJ = cktmClass.declaredMethods.firstOrNull {
+            val cktmLongPress = cktmClass.declaredMethods.firstOrNull {
                 it.parameterCount == 1 && it.parameterTypes[0] == gtglClass
             }?.apply { isAccessible = true }
-            if (cktmJ != null) {
-                module.hook(cktmJ)
+            if (cktmLongPress != null) {
+                module.hook(cktmLongPress)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
                         val gtgl = chain.getArg(0)
                         if (gtgl != null) {
-                            val rawE = (gtglFieldE.get(gtgl) as? String).orEmpty()
-                            val rawTitle = (gtglFieldF.get(gtgl) as? String).orEmpty()
+                            val rawE = (gtglIdField.get(gtgl) as? String).orEmpty()
+                            val rawTitle = (gtglTitleField.get(gtgl) as? String).orEmpty()
                             val realId = if (rawE.startsWith("gxu_item::")) {
                                 rawE.split("::").getOrNull(2).orEmpty()
                             } else {
@@ -921,11 +1072,11 @@ object NativeRobinHooks {
                     }
             }
 
-            // 4. Hook clmb.a(Object) -> Section collapse ("projects") & Project folder long-press (clng)
-            val cktqClass = Class.forName("clmb", false, cl)
-            val cktqInvoke = cktqClass.declaredMethods.first { it.name == "a" && it.parameterCount == 1 }.apply {
-                isAccessible = true
-            }
+            // 4. Hook section collapse ("projects") & Project folder long-press
+            val cktqClass = Class.forName(map.longClickLambdaClass, false, cl)
+            val cktqInvoke = cktqClass.declaredMethods.first {
+                !Modifier.isStatic(it.modifiers) && it.parameterCount == 1 && !it.isBridge && !it.isSynthetic
+            }.apply { isAccessible = true }
             module.hook(cktqInvoke)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
@@ -941,7 +1092,7 @@ object NativeRobinHooks {
                             }
                         } else if (arg.javaClass == ckuvClass) {
                             val gtak = ckuvFieldB.get(arg)
-                            val id = if (gtak != null) gtakFieldC.get(gtak) as? String else null
+                            val id = if (gtak != null) gtakIdField.get(gtak) as? String else null
                             if (id != null && id.startsWith("gxu_proj_")) {
                                 val projId = id.removePrefix("gxu_proj_")
                                 mainHandler.post { onProjectFolderLongClicked?.invoke(projId) }
@@ -952,139 +1103,174 @@ object NativeRobinHooks {
                     chain.proceed()
                 }
 
-            // 5. Hook clum.<init> + blzx.h -> Render all 63 deduplicated 960x960 vector icons natively via Compose PainterIcon (`blys`)!
-            runCatching {
-                val blzxClass = Class.forName("blzx", false, cl)
-                val blywClass = Class.forName("blyw", false, cl)
-                val blvzClass = Class.forName("blyt", false, cl)
-                val blvyClass = Class.forName("blys", false, cl)
-                val iojClass = Class.forName("ion", false, cl)
-                val ityClass = Class.forName("iuc", false, cl)
+            // 5. Universal Compose PainterIcon vector hook (63 custom 960x960 icons)
+            if (map.iconRendererClass.isNotEmpty() && map.painterIconClass.isNotEmpty() &&
+                map.resourceIconClass.isNotEmpty() && map.bitmapPainterClass.isNotEmpty() &&
+                map.androidImageBitmapClass.isNotEmpty()
+            ) {
+                runCatching {
+                    val iconRendererCls = Class.forName(map.iconRendererClass, false, cl)
+                    val resourceIconCls = Class.forName(map.resourceIconClass, false, cl)
+                    val painterIconCls = Class.forName(map.painterIconClass, false, cl)
+                    val imgBitmapCls = Class.forName(map.androidImageBitmapClass, false, cl)
+                    val bmpPainterCls = Class.forName(map.bitmapPainterClass, false, cl)
 
-                val blvzFieldA = blvzClass.getDeclaredField("a").apply { isAccessible = true }
-                val iojCtor = iojClass.getDeclaredConstructor(android.graphics.Bitmap::class.java).apply { isAccessible = true }
-                val ityCtor = ityClass.declaredConstructors.first {
-                    it.parameterCount == 2 && it.parameterTypes[1] == Long::class.javaPrimitiveType
-                }.apply { isAccessible = true }
-                val ityFilterField = runCatching { ityClass.getDeclaredField("a").apply { isAccessible = true } }.getOrNull()
-                val blvyCtor = blvyClass.declaredConstructors.first {
-                    it.parameterCount == 3 &&
-                        it.parameterTypes[1] == String::class.java &&
-                        it.parameterTypes[2] == Boolean::class.javaPrimitiveType
-                }.apply { isAccessible = true }
+                    val resIdField = resourceIconCls.instanceFieldsOfType(Int::class.javaPrimitiveType).first()
+                    val imgBmpCtor = imgBitmapCls.getDeclaredConstructor(android.graphics.Bitmap::class.java).apply {
+                        isAccessible = true
+                    }
+                    val bmpPainterCtor = bmpPainterCls.declaredConstructors.first {
+                        it.parameterCount == 2 && it.parameterTypes[1] == Long::class.javaPrimitiveType
+                    }.apply { isAccessible = true }
+                    val filterField = bmpPainterCls.instanceFieldsOfType(Int::class.javaPrimitiveType).firstOrNull()
+                    val painterIconCtor = painterIconCls.declaredConstructors.first {
+                        it.parameterCount == 3 &&
+                            it.parameterTypes[1] == String::class.java &&
+                            it.parameterTypes[2] == Boolean::class.javaPrimitiveType
+                    }.apply { isAccessible = true }
 
-                fun buildComposePainterIcon(syntheticResId: Int): Any? {
-                    composePainterIconCache[syntheticResId]?.let { return it }
-                    val spec = ProjectIconCatalog.specForSyntheticResId(syntheticResId) ?: return null
-                    val density = appContext?.resources?.displayMetrics?.density ?: 4f
-                    val px = (24f * density).roundToInt().coerceIn(48, 144)
-                    val bmp = ProjectIconCatalog.getOrRenderMaskBitmap(spec, px)
-                    val imageBitmap = iojCtor.newInstance(bmp)
-                    val packedSize = (px.toLong() shl 32) or (px.toLong() and 0xFFFFFFFFL)
-                    val bitmapPainter = ityCtor.newInstance(imageBitmap, packedSize)
-                    runCatching { ityFilterField?.setInt(bitmapPainter, 2) }
-                    val painterIcon = blvyCtor.newInstance(bitmapPainter, null, true)
-                    composePainterIconCache[syntheticResId] = painterIcon
-                    return painterIcon
-                }
+                    fun buildComposePainterIcon(syntheticResId: Int): Any? {
+                        composePainterIconCache[syntheticResId]?.let { return it }
+                        val spec = ProjectIconCatalog.specForSyntheticResId(syntheticResId) ?: return null
+                        val density = appContext?.resources?.displayMetrics?.density ?: 4f
+                        val px = (24f * density).roundToInt().coerceIn(48, 144)
+                        val bmp = ProjectIconCatalog.getOrRenderMaskBitmap(spec, px)
+                        val imageBitmap = imgBmpCtor.newInstance(bmp)
+                        val packedSize = (px.toLong() shl 32) or (px.toLong() and 0xFFFFFFFFL)
+                        val bitmapPainter = bmpPainterCtor.newInstance(imageBitmap, packedSize)
+                        runCatching { filterField?.setInt(bitmapPainter, 2) }
+                        val painterIcon = painterIconCtor.newInstance(bitmapPainter, null, true)
+                        composePainterIconCache[syntheticResId] = painterIcon
+                        return painterIcon
+                    }
 
-                val blzxMethodH = blzxClass.declaredMethods.first { m ->
-                    m.name == "h" && m.parameterCount == 7 && m.parameterTypes[0] == blywClass
-                }.apply { isAccessible = true }
-                module.hook(blzxMethodH)
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept { chain ->
-                        val iconArg = chain.getArg(0)
-                        if (iconArg != null && iconArg.javaClass == blvzClass) {
-                            val resId = runCatching { blvzFieldA.getInt(iconArg) }.getOrDefault(0)
-                            if (resId <= ProjectIconCatalog.SYNTHETIC_BASE_ID) {
-                                val painterIcon = runCatching { buildComposePainterIcon(resId) }.getOrNull()
-                                if (painterIcon != null) {
-                                    val newArgs = Array(7) { idx -> if (idx == 0) painterIcon else chain.getArg(idx) }
-                                    return@intercept chain.proceed(newArgs)
+                    val renderMethod = iconRendererCls.declaredMethods.first { m ->
+                        m.name == map.iconRendererMethod && m.parameterCount == 7
+                    }.apply { isAccessible = true }
+                    module.hook(renderMethod)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val iconArg = chain.getArg(0)
+                            if (iconArg != null && iconArg.javaClass == resourceIconCls) {
+                                val resId = runCatching { resIdField.getInt(iconArg) }.getOrDefault(0)
+                                if (resId <= ProjectIconCatalog.SYNTHETIC_BASE_ID) {
+                                    val painterIcon = runCatching { buildComposePainterIcon(resId) }.getOrNull()
+                                    if (painterIcon != null) {
+                                        val newArgs = Array(7) { idx -> if (idx == 0) painterIcon else chain.getArg(idx) }
+                                        return@intercept chain.proceed(newArgs)
+                                    }
                                 }
                             }
+                            chain.proceed()
                         }
-                        chain.proceed()
-                    }
-                isComposePainterIconHookActive = true
-                xlog(Log.INFO, "Installed blzx.h Compose PainterIcon vector hook (63 icons)")
-            }.onFailure { t ->
-                isComposePainterIconHookActive = false
-                xlog(Log.WARN, "blzx.h PainterIcon hook skipped, falling back to host folder drawable: ${t.message}")
+                    isComposePainterIconHookActive = true
+                    xlog(Log.INFO, "Installed ${iconRendererCls.name}.${renderMethod.name} PainterIcon vector hook (63 icons)")
+                }.onFailure { t ->
+                    isComposePainterIconHookActive = false
+                    xlog(Log.WARN, "PainterIcon hook skipped, falling back to host folder drawable: ${t.message}")
+                }
             }
 
-            runCatching {
-                val clbuClass = Class.forName("clum", false, cl)
-                val clbuCtor = clbuClass.declaredConstructors.first { ctor ->
-                    ctor.parameterCount == 7 &&
-                        ctor.parameterTypes[1] == ckuvClass &&
-                        ctor.parameterTypes[2] == Int::class.javaPrimitiveType
-                }.apply { isAccessible = true }
-                val clbuFieldA = clbuClass.getDeclaredField("a").apply { isAccessible = true }
-                module.hook(clbuCtor)
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept { chain ->
-                        val res = chain.proceed()
-                        runCatching {
-                            val thisObj = chain.thisObject ?: return@runCatching
-                            val ckuvArg = chain.getArg(1) ?: return@runCatching
-                            val gtak = ckuvFieldB.get(ckuvArg) ?: return@runCatching
-                            val gtakId = gtakFieldC.get(gtak) as? String ?: return@runCatching
-                            val customId = customProjectDrawableById[gtakId]
-                            if (customId != null && customId != 0) {
-                                clbuFieldA.setInt(thisObj, customId)
+            if (map.folderRowLambdaClass.isNotEmpty()) {
+                runCatching {
+                    val clbuClass = Class.forName(map.folderRowLambdaClass, false, cl)
+                    val clbuCtor = clbuClass.declaredConstructors.first { ctor ->
+                        ctor.parameterCount >= 5 &&
+                            ctor.parameterTypes[1] == ckuvClass &&
+                            ctor.parameterTypes[2] == Int::class.javaPrimitiveType
+                    }.apply { isAccessible = true }
+                    val clbuIconResField = clbuClass.declaredFields.first {
+                        !Modifier.isStatic(it.modifiers) &&
+                            it.type == Int::class.javaPrimitiveType &&
+                            it.name != "\$cid"
+                    }.apply { isAccessible = true }
+                    module.hook(clbuCtor)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val res = chain.proceed()
+                            runCatching {
+                                val thisObj = chain.thisObject ?: return@runCatching
+                                val ckuvArg = chain.getArg(1) ?: return@runCatching
+                                val gtak = ckuvFieldB.get(ckuvArg) ?: return@runCatching
+                                val gtakId = gtakIdField.get(gtak) as? String ?: return@runCatching
+                                val customId = customProjectDrawableById[gtakId]
+                                if (customId != null && customId != 0) {
+                                    clbuIconResField.setInt(thisObj, customId)
+                                }
                             }
+                            res
                         }
-                        res
-                    }
-                xlog(Log.INFO, "Installed clum native icon ID override hook (63 icons)")
-            }.onFailure { t ->
-                xlog(Log.WARN, "clum icon override hook skipped: ${t.message}")
+                    xlog(Log.INFO, "Installed ${clbuClass.name} native icon ID override hook")
+                }.onFailure { t ->
+                    xlog(Log.WARN, "Folder row icon override hook skipped: ${t.message}")
+                }
             }
 
             sideNavInstalled.set(true)
             isSideNavHookActive = true
-            xlog(Log.INFO, "Installed native Compose SideNav Projects hooks successfully")
+            xlog(Log.INFO, "Installed native Compose SideNav Projects hooks successfully (${ckwyClass.name}.${gMethod.name})")
         }.onFailure { t ->
             xlog(Log.ERROR, "Native SideNav hook error (${t.javaClass.simpleName}: ${t.message})", t)
         }
     }
 
-    /**
-     * Hooks SideNav V3 Compose conversation long-press menu (`clca.s` + `clbx` + `ckvk`) so every chat
-     * replaces "Add to notebook" (`ckpg.d`) with "Add to project" and supports "Remove from project" (`ckpg.e`).
-     */
-    private fun installComposeThreadMenuHooks(module: XposedModule, cl: ClassLoader) {
+    private fun installComposeThreadMenuHooks(module: XposedModule, cl: ClassLoader, map: RobinHookMap) {
+        if (map.composeThreadMenuClass.isEmpty() || map.composeThreadMenuMethod.isEmpty() ||
+            map.threadActionItemClass.isEmpty() || map.threadActionEnumClass.isEmpty()
+        ) {
+            return
+        }
         runCatching {
-            val clcaClass = Class.forName("clur", false, cl)
-            val clbxClass = Class.forName("cluo", false, cl)
-            val ckuwClass = Class.forName("clnh", false, cl)
-            val ckvkClass = Class.forName("clns", false, cl)
-            val ckphClass = Class.forName("clhv", false, cl)
-            val ckpgClass = Class.forName("clhu", false, cl)
-            val gtglClass = Class.forName("gvdr", false, cl)
-            val hvudClass = Class.forName("hxsm", false, cl)
-            val hvudUnit = hvudClass.getDeclaredField("a").apply { isAccessible = true }.get(null)
+            val clcaClass = Class.forName(map.composeThreadMenuClass, false, cl)
+            val ckuwClass = Class.forName(map.threadItemClass, false, cl)
+            val ckphClass = Class.forName(map.threadActionItemClass, false, cl)
+            val ckpgClass = Class.forName(map.threadActionEnumClass, false, cl)
+            val hvudClass = Class.forName(map.kotlinUnitClass, false, cl)
+            val hvudUnit = hvudClass.declaredFields.first {
+                Modifier.isStatic(it.modifiers) && it.type == hvudClass
+            }.apply { isAccessible = true }.get(null)
 
-            val ckpgMove = ckpgClass.getDeclaredField("d").apply { isAccessible = true }.get(null)
-            val ckpgRemove = ckpgClass.getDeclaredField("e").apply { isAccessible = true }.get(null)
-            val ckphFieldA = ckphClass.getDeclaredField("a").apply { isAccessible = true }
+            val ckuwCtor = ckuwClass.declaredConstructors.first {
+                it.parameterCount == 6 && it.parameterTypes[0] == Boolean::class.javaPrimitiveType
+            }
+            val gtglClass = ckuwCtor.parameterTypes[1]
+            val ckuwFieldB = ckuwClass.instanceFieldsOfType(gtglClass).first()
+            val gtglStrFields = gtglClass.instanceFieldsOfType(String::class.java)
+            val gtglIdField = gtglStrFields[0]
+            val gtglTitleField = gtglStrFields[1]
+
+            val ckpgMove = ckpgClass.enumConstants?.firstOrNull { (it as? Enum<*>)?.name == "MOVE_TO_PROJECT" }
+                ?: error("MOVE_TO_PROJECT missing on ${ckpgClass.name}")
+            val ckpgRemove = ckpgClass.enumConstants?.firstOrNull { (it as? Enum<*>)?.name == "REMOVE_FROM_PROJECT" }
+                ?: error("REMOVE_FROM_PROJECT missing on ${ckpgClass.name}")
+            val ckphActionField = ckphClass.instanceFieldsOfType(ckpgClass).first()
             val ckphCtor = ckphClass.declaredConstructors.first { it.parameterCount == 4 }.apply {
                 isAccessible = true
             }
 
-            val clbxFieldD = clbxClass.getDeclaredField("d").apply { isAccessible = true }
-            val ckuwFieldB = ckuwClass.getDeclaredField("b").apply { isAccessible = true }
-            val gtglFieldE = gtglClass.getDeclaredField("e").apply { isAccessible = true }
-            val gtglFieldF = gtglClass.getDeclaredField("f").apply { isAccessible = true }
-
             val clcaMethodS = clcaClass.declaredMethods.first { m ->
-                m.name == "s" &&
-                    m.parameterCount == 8 &&
+                m.name == map.composeThreadMenuMethod &&
+                    m.parameterCount >= 6 &&
                     m.parameterTypes[0] == List::class.java &&
                     m.parameterTypes[1] == Boolean::class.javaPrimitiveType
             }.apply { isAccessible = true }
+            val paramCount = clcaMethodS.parameterCount
+
+            fun extractGtglFromCallbackLambda(fnObj: Any?): Any? {
+                if (fnObj == null) return null
+                val fields = instanceFieldsCache.getOrPut(fnObj.javaClass) {
+                    fnObj.javaClass.declaredFields
+                        .filter { !Modifier.isStatic(it.modifiers) && !it.type.isPrimitive }
+                        .onEach { it.isAccessible = true }
+                        .toTypedArray()
+                }
+                for (f in fields) {
+                    val v = runCatching { f.get(fnObj) }.getOrNull() ?: continue
+                    if (gtglClass.isInstance(v)) return v
+                    if (ckuwClass.isInstance(v)) return ckuwFieldB.get(v)
+                }
+                return null
+            }
 
             module.hook(clcaMethodS)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -1096,20 +1282,9 @@ object NativeRobinHooks {
                             if (!pair.first.enabled || !pair.first.projectsEnabled) return@runCatching null
                             @Suppress("UNCHECKED_CAST")
                             val origList = (chain.getArg(0) as? List<Any?>) ?: return@runCatching null
-                            val fnObj = chain.getArg(3)
-                            val rawTarget = if (fnObj != null && clbxClass.isInstance(fnObj)) {
-                                clbxFieldD.get(fnObj)
-                            } else {
-                                null
-                            }
-                            val gtgl = when {
-                                rawTarget == null -> null
-                                gtglClass.isInstance(rawTarget) -> rawTarget
-                                ckuwClass.isInstance(rawTarget) -> ckuwFieldB.get(rawTarget)
-                                else -> null
-                            }
-                            val rawE = if (gtgl != null) (gtglFieldE.get(gtgl) as? String).orEmpty() else ""
-                            val rawTitle = if (gtgl != null) (gtglFieldF.get(gtgl) as? String).orEmpty() else ""
+                            val gtgl = extractGtglFromCallbackLambda(chain.getArg(3))
+                            val rawE = if (gtgl != null) (gtglIdField.get(gtgl) as? String).orEmpty() else ""
+                            val rawTitle = if (gtgl != null) (gtglTitleField.get(gtgl) as? String).orEmpty() else ""
                             val realId = if (rawE.startsWith("gxu_item::")) {
                                 rawE.split("::").getOrNull(2).orEmpty()
                             } else {
@@ -1118,40 +1293,43 @@ object NativeRobinHooks {
                             val cleanTitle = rawTitle.trimStart('\u00A0', ' ').trim()
 
                             val hCtx = appContext
-                            val addToProjectTextRes = hCtx?.resources?.getIdentifier(
+                            val addToProjectTextRes = resolveResId(
+                                hCtx,
+                                "string",
                                 "assistant_chat_threads_chat_add_to_project_menu_description",
-                                "string",
-                                hCtx.packageName,
-                            )?.takeIf { it != 0 } ?: MOVE_TO_PROJECT_TEXT_RES_ID
-                            val addToProjectIconRes = hCtx?.resources?.getIdentifier(
+                            )
+                            val addToProjectIconRes = resolveResId(
+                                hCtx,
+                                "drawable",
                                 "assistant_lumi_icons_folder_open_24",
-                                "drawable",
-                                hCtx.packageName,
-                            )?.takeIf { it != 0 } ?: MOVE_TO_PROJECT_ICON_RES_ID
-                            val removeFromProjectTextRes = hCtx?.resources?.getIdentifier(
-                                "assistant_chat_threads_chat_remove_from_superproject_menu_description",
+                                "assistant_lumi_icons_folder_24",
+                            )
+                            val removeFromProjectTextRes = resolveResId(
+                                hCtx,
                                 "string",
-                                hCtx.packageName,
-                            )?.takeIf { it != 0 } ?: REMOVE_FROM_PROJECT_TEXT_RES_ID
-                            val removeFromProjectIconRes = hCtx?.resources?.getIdentifier(
-                                "assistant_lumi_icons_undo_24",
+                                "assistant_chat_threads_chat_remove_from_superproject_menu_description",
+                                "assistant_chat_threads_chat_remove_from_project_menu_description",
+                            )
+                            val removeFromProjectIconRes = resolveResId(
+                                hCtx,
                                 "drawable",
-                                hCtx.packageName,
-                            )?.takeIf { it != 0 } ?: REMOVE_FROM_PROJECT_ICON_RES_ID
+                                "assistant_lumi_icons_undo_24",
+                            )
+                            if (addToProjectTextRes == 0) return@runCatching null
 
                             val newList = ArrayList<Any?>(origList)
                             val moveItem = ckphCtor.newInstance(
                                 ckpgMove,
                                 addToProjectTextRes,
-                                Integer.valueOf(addToProjectIconRes),
+                                if (addToProjectIconRes != 0) Integer.valueOf(addToProjectIconRes) else null,
                                 299035,
                             )
-                            val existingMoveIdx = newList.indexOfFirst { it != null && ckphFieldA.get(it) === ckpgMove }
+                            val existingMoveIdx = newList.indexOfFirst { it != null && ckphActionField.get(it) === ckpgMove }
                             if (existingMoveIdx >= 0) {
                                 newList[existingMoveIdx] = moveItem
                             } else {
                                 val deleteIdx = newList.indexOfLast {
-                                    val act = if (it != null) ckphFieldA.get(it) else null
+                                    val act = if (it != null) ckphActionField.get(it) else null
                                     (act as? Enum<*>)?.name == "DELETE" || act?.toString()?.contains("DELETE") == true
                                 }
                                 val insertIdx = if (deleteIdx >= 0) deleteIdx else newList.size
@@ -1163,18 +1341,18 @@ object NativeRobinHooks {
                             } else {
                                 null
                             }
-                            val existingRemoveIdx = newList.indexOfFirst { it != null && ckphFieldA.get(it) === ckpgRemove }
-                            if (assigned != null) {
+                            val existingRemoveIdx = newList.indexOfFirst { it != null && ckphActionField.get(it) === ckpgRemove }
+                            if (assigned != null && removeFromProjectTextRes != 0) {
                                 val removeItem = ckphCtor.newInstance(
                                     ckpgRemove,
                                     removeFromProjectTextRes,
-                                    Integer.valueOf(removeFromProjectIconRes),
+                                    if (removeFromProjectIconRes != 0) Integer.valueOf(removeFromProjectIconRes) else null,
                                     300085,
                                 )
                                 if (existingRemoveIdx >= 0) {
                                     newList[existingRemoveIdx] = removeItem
                                 } else {
-                                    val moveIdx = newList.indexOfFirst { it != null && ckphFieldA.get(it) === ckpgMove }
+                                    val moveIdx = newList.indexOfFirst { it != null && ckphActionField.get(it) === ckpgMove }
                                     newList.add((moveIdx + 1).coerceIn(0, newList.size), removeItem)
                                 }
                             } else if (existingRemoveIdx >= 0 && pair.first.replaceNotebooks) {
@@ -1182,89 +1360,103 @@ object NativeRobinHooks {
                             }
                             newList
                         }.onFailure { t ->
-                            xlog(Log.WARN, "clca.s menu transform error: ${t.message}")
+                            xlog(Log.WARN, "Compose thread menu transform error: ${t.message}")
                         }.getOrNull()
 
                         if (transformedList != null) {
-                            val newArgs = Array(8) { idx -> if (idx == 0) transformedList else chain.getArg(idx) }
+                            val newArgs = Array(paramCount) { idx -> if (idx == 0) transformedList else chain.getArg(idx) }
                             return@intercept chain.proceed(newArgs)
                         }
                     }
                     chain.proceed()
                 }
 
-            val ckvkCidField = ckvkClass.declaredFields.first { it.type == Int::class.javaPrimitiveType }.apply {
-                isAccessible = true
-            }
-            val ckvkInvoke = ckvkClass.declaredMethods.first { it.name == "invoke" && it.parameterCount == 2 }.apply {
-                isAccessible = true
-            }
-            module.hook(ckvkInvoke)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept { chain ->
-                    val thisObj = chain.thisObject
-                    val ckpgArg = chain.getArg(0)
-                    val gtglArg = chain.getArg(1)
-                    if (thisObj != null && ckpgArg != null && gtglArg != null) {
-                        val pair = ensureFreshCache()
-                        val projectsActive = pair?.first?.enabled == true && pair.first.projectsEnabled
-                        val cid = ckvkCidField.getInt(thisObj)
-                        val rawE = (gtglFieldE.get(gtglArg) as? String).orEmpty()
-                        val rawTitle = (gtglFieldF.get(gtglArg) as? String).orEmpty()
-                        val realId = if (rawE.startsWith("gxu_item::")) {
-                            rawE.split("::").getOrNull(2).orEmpty()
-                        } else {
-                            rawE
-                        }
-                        val cleanTitle = rawTitle.trimStart('\u00A0', ' ').trim()
+            if (map.composeMenuActionHandlerClass.isNotEmpty()) {
+                val ckvkClass = Class.forName(map.composeMenuActionHandlerClass, false, cl)
+                val ckvkInvoke = ckvkClass.declaredMethods.first {
+                    it.name == "invoke" && it.parameterCount == 2
+                }.apply { isAccessible = true }
+                module.hook(ckvkInvoke)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val ckpgArg = chain.getArg(0)
+                        val gtglArg = chain.getArg(1)
+                        if (ckpgArg != null && gtglArg != null &&
+                            ckpgClass.isInstance(ckpgArg) && gtglClass.isInstance(gtglArg)
+                        ) {
+                            val pair = ensureFreshCache()
+                            val projectsActive = pair?.first?.enabled == true && pair.first.projectsEnabled
+                            val rawE = (gtglIdField.get(gtglArg) as? String).orEmpty()
+                            val rawTitle = (gtglTitleField.get(gtglArg) as? String).orEmpty()
+                            val realId = if (rawE.startsWith("gxu_item::")) {
+                                rawE.split("::").getOrNull(2).orEmpty()
+                            } else {
+                                rawE
+                            }
+                            val cleanTitle = rawTitle.trimStart('\u00A0', ' ').trim()
 
-                        if (projectsActive && ckpgArg === ckpgMove) {
-                            val now = System.currentTimeMillis()
-                            if (now - lastMoveSheetRequestMs > 250L) {
-                                lastMoveSheetRequestMs = now
-                                mainHandler.postDelayed({
-                                    onMoveThreadRequested?.invoke(realId, cleanTitle)
-                                }, 90L)
+                            if (projectsActive && ckpgArg === ckpgMove) {
+                                val now = System.currentTimeMillis()
+                                if (now - lastMoveSheetRequestMs > 250L) {
+                                    lastMoveSheetRequestMs = now
+                                    mainHandler.postDelayed({
+                                        onMoveThreadRequested?.invoke(realId, cleanTitle)
+                                    }, 90L)
+                                }
+                                return@intercept hvudUnit
                             }
-                            return@intercept hvudUnit
-                        }
-                        if (projectsActive && ckpgArg === ckpgRemove) {
-                            mainHandler.post {
-                                onRemoveThreadFromProject?.invoke(realId, cleanTitle)
+                            if (projectsActive && ckpgArg === ckpgRemove) {
+                                mainHandler.post {
+                                    onRemoveThreadFromProject?.invoke(realId, cleanTitle)
+                                }
+                                return@intercept hvudUnit
                             }
-                            return@intercept hvudUnit
-                        }
-                        if (cid == 0 && rawE.startsWith("gxu_item::")) {
-                            val matched = syntheticChatTargets[rawE]?.matchedGtgl
-                                ?: knownThreadsByConvId[ProjectStoreState.normalizeConvId(realId)]?.gtgl
-                                ?: knownThreadsByTitle[cleanTitle.lowercase(Locale.US)]?.gtgl
-                            if (matched != null) {
-                                return@intercept chain.proceed(arrayOf(ckpgArg, matched))
+                            if (rawE.startsWith("gxu_item::")) {
+                                val matched = syntheticChatTargets[rawE]?.matchedGtgl
+                                    ?: knownThreadsByConvId[ProjectStoreState.normalizeConvId(realId)]?.gtgl
+                                    ?: knownThreadsByTitle[cleanTitle.lowercase(Locale.US)]?.gtgl
+                                if (matched != null) {
+                                    return@intercept chain.proceed(arrayOf(ckpgArg, matched))
+                                }
                             }
                         }
+                        chain.proceed()
                     }
-                    chain.proceed()
-                }
+            }
 
             composeMenuInstalled.set(true)
-            xlog(Log.INFO, "Installed native Compose thread menu 'Add to project' hooks (clca.s/ckvk)")
+            xlog(Log.INFO, "Installed native Compose thread menu hooks (${clcaClass.name}.${clcaMethodS.name})")
         }.onFailure { t ->
             xlog(Log.WARN, "Compose thread menu hook skipped: ${t.message}")
         }
     }
 
-    private fun installThreadSheetHooks(module: XposedModule, cl: ClassLoader) {
+    private fun installThreadSheetHooks(module: XposedModule, cl: ClassLoader, map: RobinHookMap) {
+        if (map.threadSheetFragClass.isEmpty()) return
         runCatching {
-            val ckppClass = Class.forName("clid", false, cl)
-            val ckpwClass = Class.forName("clik", false, cl)
-            val gtglClass = Class.forName("gvdr", false, cl)
+            val ckppClass = Class.forName(map.threadSheetFragClass, false, cl)
+            val ckuwClass = Class.forName(map.threadItemClass, false, cl)
+            val gtglClass = ckuwClass.declaredConstructors.first {
+                it.parameterCount == 6 && it.parameterTypes[0] == Boolean::class.javaPrimitiveType
+            }.parameterTypes[1]
 
-            val ckppMethodG = ckppClass.getMethod("G")
+            val peerGetter = ckppClass.declaredMethods.first { m ->
+                !Modifier.isStatic(m.modifiers) &&
+                    m.parameterCount == 0 &&
+                    !m.returnType.isPrimitive &&
+                    m.returnType != Any::class.java &&
+                    m.returnType != Class::class.java &&
+                    m.returnType.declaredMethods.any { pm ->
+                        pm.returnType.name.endsWith("ThreadsActionsBottomSheetViewModel")
+                    }
+            }.apply { isAccessible = true }
+            val ckpwClass = peerGetter.returnType
             val ckppDismiss = ckppClass.getMethod("dismissAllowingStateLoss")
-            val ckpwFieldC = ckpwClass.declaredFields.first { it.type == ckppClass }.apply { isAccessible = true }
-            val ckpwFieldL = ckpwClass.declaredFields.first { it.type == gtglClass }.apply { isAccessible = true }
-            val gtglFieldE = gtglClass.getDeclaredField("e").apply { isAccessible = true }
-            val gtglFieldF = gtglClass.getDeclaredField("f").apply { isAccessible = true }
+            val ckpwFragField = ckpwClass.instanceFieldsOfType(ckppClass).first()
+            val ckpwConvField = ckpwClass.instanceFieldsOfType(gtglClass).first()
+            val gtglStrFields = gtglClass.instanceFieldsOfType(String::class.java)
+            val gtglIdField = gtglStrFields[0]
+            val gtglTitleField = gtglStrFields[1]
 
             fun setMaterialButtonIcon(btn: android.widget.Button, iconResId: Int, fallbackKey: String) {
                 if (iconResId != 0) {
@@ -1284,9 +1476,7 @@ object NativeRobinHooks {
                 }
                 if (drawableSetter != null) {
                     val dr = ProjectIconCatalog.createDrawable(btn.context, fallbackKey, sizeDp = 24f)
-                    if (dr != null) {
-                        runCatching { drawableSetter.invoke(btn, dr) }
-                    }
+                    runCatching { drawableSetter.invoke(btn, dr) }
                 }
             }
 
@@ -1294,9 +1484,9 @@ object NativeRobinHooks {
                 val pair = ensureFreshCache() ?: return
                 if (!pair.first.enabled || !pair.first.projectsEnabled) return
 
-                val gtgl = ckpwFieldL.get(ckpw)
-                val rawE = if (gtgl != null) (gtglFieldE.get(gtgl) as? String).orEmpty() else ""
-                val rawTitle = if (gtgl != null) (gtglFieldF.get(gtgl) as? String).orEmpty() else ""
+                val gtgl = ckpwConvField.get(ckpw)
+                val rawE = if (gtgl != null) (gtglIdField.get(gtgl) as? String).orEmpty() else ""
+                val rawTitle = if (gtgl != null) (gtglTitleField.get(gtgl) as? String).orEmpty() else ""
                 val parsedId = if (rawE.startsWith("gxu_item::")) {
                     rawE.split("::").getOrNull(2).orEmpty()
                 } else {
@@ -1308,46 +1498,63 @@ object NativeRobinHooks {
                 if (rawId.isEmpty() && title.isEmpty()) return
 
                 val ctx = rootView.context
-                val folderIconRes = ctx.resources.getIdentifier(
+                val moveBtnId = resolveResId(
+                    ctx,
+                    "id",
+                    "assistant_robin_threads_actions_thread_to_project_button",
+                    "assistant_robin_threads_actions_move_to_project_button",
+                )
+                val removeBtnId = resolveResId(
+                    ctx,
+                    "id",
+                    "assistant_robin_threads_actions_remove_thread_from_project_button",
+                    "assistant_robin_threads_actions_remove_from_project_button",
+                )
+                val folderIconRes = resolveResId(
+                    ctx,
+                    "drawable",
                     "assistant_lumi_icons_folder_open_24",
+                    "assistant_lumi_icons_folder_24",
+                )
+                val removeIconRes = resolveResId(
+                    ctx,
                     "drawable",
-                    ctx.packageName,
-                ).takeIf { it != 0 } ?: MOVE_TO_PROJECT_ICON_RES_ID
-                val removeIconRes = ctx.resources.getIdentifier(
                     "assistant_lumi_icons_undo_24",
-                    "drawable",
-                    ctx.packageName,
                 )
 
                 val assigned = pair.second.findProjectForChat(rawId, title)
 
-                rootView.findViewById<android.widget.Button>(MOVE_TO_PROJECT_BTN_ID)?.let { moveBtn ->
-                    moveBtn.visibility = View.VISIBLE
-                    setMaterialButtonIcon(moveBtn, folderIconRes, "folder")
-                    moveBtn.text = "Add to project"
-                    moveBtn.setOnClickListener {
-                        runCatching { ckppDismiss.invoke(frag) }
-                        mainHandler.postDelayed({
-                            onMoveThreadRequested?.invoke(rawId, title)
-                        }, 80L)
+                if (moveBtnId != 0) {
+                    rootView.findViewById<android.widget.Button>(moveBtnId)?.let { moveBtn ->
+                        moveBtn.visibility = View.VISIBLE
+                        setMaterialButtonIcon(moveBtn, folderIconRes, "folder")
+                        moveBtn.text = "Add to project"
+                        moveBtn.setOnClickListener {
+                            runCatching { ckppDismiss.invoke(frag) }
+                            mainHandler.postDelayed({
+                                onMoveThreadRequested?.invoke(rawId, title)
+                            }, 80L)
+                        }
                     }
                 }
 
-                rootView.findViewById<android.widget.Button>(REMOVE_FROM_PROJECT_BTN_ID)?.let { removeBtn ->
-                    if (assigned != null) {
-                        removeBtn.visibility = View.VISIBLE
-                        if (removeIconRes != 0) {
-                            setMaterialButtonIcon(removeBtn, removeIconRes, "folder")
-                        }
-                        removeBtn.text = "Remove from ${assigned.name}"
-                        removeBtn.setOnClickListener {
-                            runCatching { ckppDismiss.invoke(frag) }
-                            mainHandler.post {
-                                onRemoveThreadFromProject?.invoke(rawId, title)
+                if (removeBtnId != 0) {
+                    rootView.findViewById<android.widget.Button>(removeBtnId)?.let { removeBtn ->
+                        if (assigned != null) {
+                            removeBtn.visibility = View.VISIBLE
+                            if (removeIconRes != 0) {
+                                setMaterialButtonIcon(removeBtn, removeIconRes, "folder")
                             }
+                            removeBtn.text = "Remove from ${assigned.name}"
+                            removeBtn.setOnClickListener {
+                                runCatching { ckppDismiss.invoke(frag) }
+                                mainHandler.post {
+                                    onRemoveThreadFromProject?.invoke(rawId, title)
+                                }
+                            }
+                        } else if (pair.first.replaceNotebooks) {
+                            removeBtn.visibility = View.GONE
                         }
-                    } else {
-                        removeBtn.visibility = View.GONE
                     }
                 }
             }
@@ -1359,7 +1566,7 @@ object NativeRobinHooks {
                     val res = chain.proceed()
                     val frag = chain.thisObject ?: return@intercept res
                     val rootView = chain.getArg(0) as? View ?: return@intercept res
-                    val ckpw = runCatching { ckppMethodG.invoke(frag) }.getOrNull() ?: return@intercept res
+                    val ckpw = runCatching { peerGetter.invoke(frag) }.getOrNull() ?: return@intercept res
 
                     runCatching { applyProjectActionsToSheet(frag, ckpw, rootView) }
                     rootView.post {
@@ -1375,87 +1582,106 @@ object NativeRobinHooks {
                     res
                 }
 
-            // Hook clig.a(Object) — the async coroutine state collector inside clid.onViewCreated that
-            // otherwise overwrites 2131430500 back to "Add to notebook" (or GONE on Task threads) and hides 2131430495!
-            runCatching {
-                val ckpsClass = Class.forName("clig", false, cl)
-                val ckpwFieldInCkps = ckpsClass.declaredFields.firstOrNull { it.type == ckpwClass }?.apply {
-                    isAccessible = true
-                }
-                val viewFieldInCkps = ckpsClass.declaredFields.firstOrNull {
-                    View::class.java.isAssignableFrom(it.type)
-                }?.apply { isAccessible = true }
-                val ckpsMethods = ckpsClass.declaredMethods.filter { m ->
-                    m.parameterCount == 1 && !m.isBridge && !m.isSynthetic
-                }
-                for (m in ckpsMethods) {
-                    m.isAccessible = true
-                    module.hook(m)
-                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                        .intercept { chain ->
-                            val res = chain.proceed()
-                            runCatching {
-                                val thisObj = chain.thisObject ?: return@runCatching
-                                val ckpw = ckpwFieldInCkps?.get(thisObj) ?: return@runCatching
-                                val rootView = viewFieldInCkps?.get(thisObj) as? View ?: return@runCatching
-                                val frag = ckpwFieldC.get(ckpw) ?: return@runCatching
-                                applyProjectActionsToSheet(frag, ckpw, rootView)
-                            }.onFailure { e ->
-                                xlog(Log.WARN, "ckps post-apply error: ${e.message}")
+            if (map.threadSheetCollectorClass.isNotEmpty()) {
+                runCatching {
+                    val ckpsClass = Class.forName(map.threadSheetCollectorClass, false, cl)
+                    val ckpwFieldInCkps = ckpsClass.instanceFieldsOfType(ckpwClass).firstOrNull()
+                    val viewFieldInCkps = ckpsClass.declaredFields.firstOrNull {
+                        !Modifier.isStatic(it.modifiers) && View::class.java.isAssignableFrom(it.type)
+                    }?.apply { isAccessible = true }
+                    val ckpsMethods = ckpsClass.declaredMethods.filter { m ->
+                        !Modifier.isStatic(m.modifiers) && m.parameterCount == 1 && !m.isBridge && !m.isSynthetic
+                    }
+                    for (m in ckpsMethods) {
+                        m.isAccessible = true
+                        module.hook(m)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept { chain ->
+                                val res = chain.proceed()
+                                runCatching {
+                                    val thisObj = chain.thisObject ?: return@runCatching
+                                    val ckpw = ckpwFieldInCkps?.get(thisObj) ?: return@runCatching
+                                    val rootView = viewFieldInCkps?.get(thisObj) as? View ?: return@runCatching
+                                    val frag = ckpwFragField.get(ckpw) ?: return@runCatching
+                                    applyProjectActionsToSheet(frag, ckpw, rootView)
+                                }.onFailure { e ->
+                                    xlog(Log.WARN, "Sheet state collector post-apply error: ${e.message}")
+                                }
+                                res
                             }
-                            res
-                        }
+                    }
+                    xlog(Log.INFO, "Installed ${ckpsClass.name} async state collector hook (${ckpsMethods.size} methods)")
+                }.onFailure { t ->
+                    xlog(Log.WARN, "Sheet state collector hook skipped: ${t.message}")
                 }
-                xlog(Log.INFO, "Installed ckps async state collector hook (${ckpsMethods.size} methods)")
-            }.onFailure { t ->
-                xlog(Log.WARN, "ckps hook skipped: ${t.message}")
             }
 
             threadSheetInstalled.set(true)
-            xlog(Log.INFO, "Installed native thread bottom-sheet 'Add to project / Remove' hooks")
+            xlog(Log.INFO, "Installed native thread bottom-sheet 'Add to project / Remove' hooks (${ckppClass.name})")
         }.onFailure { t ->
             xlog(Log.WARN, "Thread sheet hook skipped: ${t.message}")
         }
     }
 
-    private fun installAutoHighHooks(module: XposedModule, cl: ClassLoader) {
+    private fun installAutoHighHooks(module: XposedModule, cl: ClassLoader, map: RobinHookMap) {
+        if (map.autoHighCoroutineClass.isEmpty() || map.modeSelectorDataClass.isEmpty() ||
+            map.thinkingUiModelClass.isEmpty() || map.thinkingOptionClass.isEmpty() ||
+            map.thinkingSelectCoroutineClass.isEmpty() || map.coroutinesLaunchClass.isEmpty()
+        ) {
+            return
+        }
         runCatching {
-            val bdnpClass = Class.forName("bdnr", false, cl)
-            val bdnmClass = Class.forName("bdnp", false, cl)
-            val bdsuClass = Class.forName("bdsu", false, cl)
-            val bdstClass = Class.forName("bdst", false, cl)
-            val aoekClass = Class.forName("aojc", false, cl)
-            val bcypClass = Class.forName("bcys", false, cl)
-            val modeVmClass = Class.forName(
-                "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.chat.ModeSelectorViewModel",
-                false,
-                cl,
-            )
+            val bdnpClass = Class.forName(map.autoHighCoroutineClass, false, cl)
+            val bdnmClass = Class.forName(map.modeSelectorDataClass, false, cl)
+            val bdsuClass = Class.forName(map.thinkingUiModelClass, false, cl)
+            val bdstClass = Class.forName(map.thinkingOptionClass, false, cl)
+            val bdntClass = Class.forName(map.thinkingSelectCoroutineClass, false, cl)
+            val launchCls = Class.forName(map.coroutinesLaunchClass, false, cl)
+            val modeVmClass = Class.forName(MODE_SELECTOR_VM_CLASS, false, cl)
 
-            val bdnpFieldG = bdnpClass.getDeclaredField("g").apply { isAccessible = true }
-            val bdnpFieldL = bdnpClass.getDeclaredField("l").apply { isAccessible = true }
-            val modeVmFieldP = modeVmClass.getDeclaredField("o").apply { isAccessible = true }
+            val bdnpVmField = bdnpClass.instanceFieldsOfType(modeVmClass).first()
+            val bdnpSurfaceField = bdnpClass.declaredFields.firstOrNull {
+                !Modifier.isStatic(it.modifiers) && it.type.isEnum
+            }?.apply { isAccessible = true }
 
-            val bdnmFieldB = bdnmClass.getDeclaredField("b").apply { isAccessible = true }
-            val bdnmFieldG = bdnmClass.getDeclaredField("g").apply { isAccessible = true }
-            val bdnmFieldI = bdnmClass.getDeclaredField("i").apply { isAccessible = true }
+            val modeVmChatCtrlField = modeVmClass.declaredFields.firstOrNull {
+                !Modifier.isStatic(it.modifiers) && it.type.name.endsWith("ChatControllerId")
+            }?.apply { isAccessible = true }
+            val vmCtor = modeVmClass.declaredConstructors.maxByOrNull { it.parameterCount }!!
+            val modeVmScopeField = modeVmClass.instanceFieldsOfType(vmCtor.parameterTypes[1]).first()
+            val modeVmDispatcherField = modeVmClass.instanceFieldsOfType(vmCtor.parameterTypes[2]).first()
 
-            val bdsuFieldA = bdsuClass.getDeclaredField("a").apply { isAccessible = true }
-            val bdsuFieldB = bdsuClass.getDeclaredField("b").apply { isAccessible = true }
+            val bdnmThinkingField = bdnmClass.instanceFieldsOfType(bdsuClass).first()
+            val bdnmVisibleField = bdnmClass.instanceFieldsOfType(Boolean::class.javaPrimitiveType).first()
+            val bdnmConfigField = bdnmClass.declaredFields.firstOrNull { f ->
+                !Modifier.isStatic(f.modifiers) &&
+                    f.type != bdsuClass &&
+                    bdnpClass.declaredFields.any { !Modifier.isStatic(it.modifiers) && it.type == f.type }
+            }?.apply { isAccessible = true }
 
-            val bdstFieldA = bdstClass.getDeclaredField("a").apply { isAccessible = true }
-            val bdstFieldB = bdstClass.getDeclaredField("b").apply { isAccessible = true }
-            val bdstFieldC = bdstClass.getDeclaredField("c").apply { isAccessible = true }
-            val bdstFieldH = bdstClass.getDeclaredField("h").apply { isAccessible = true }
+            val bdsuSelectedField = bdsuClass.instanceFieldsOfType(bdstClass).first()
+            val bdsuOptionsField = bdsuClass.instanceFieldsOfType(List::class.java).first()
 
-            val aoekCtor: Constructor<*> = aoekClass.declaredConstructors.first {
-                it.parameterCount == 1 && it.parameterTypes[0] == Int::class.javaPrimitiveType
+            val bdstIdField = bdstClass.instanceFieldsOfType(Int::class.javaPrimitiveType).first()
+            val bdstStrFields = bdstClass.instanceFieldsOfType(String::class.java)
+            val bdstRoutingField = bdstStrFields[0]
+            val bdstTitleField = bdstStrFields[1]
+            val bdstBoolFields = bdstClass.instanceFieldsOfType(Boolean::class.javaPrimitiveType)
+            val bdstDisabledField = bdstBoolFields[1]
+
+            val bdntCtor: Constructor<*> = bdntClass.declaredConstructors.first {
+                it.parameterCount == 4 &&
+                    it.parameterTypes[0] == modeVmClass &&
+                    it.parameterTypes[1] == String::class.java &&
+                    it.parameterTypes[2] == Int::class.javaPrimitiveType
             }.apply { isAccessible = true }
-            val bcypCtor: Constructor<*> = bcypClass.declaredConstructors.first {
-                it.parameterCount == 2 && it.parameterTypes[1] == Int::class.javaPrimitiveType
-            }.apply { isAccessible = true }
-            val bcypInvoke: Method = bcypClass.declaredMethods.first {
-                it.name == "invoke" && it.parameterCount == 2
+
+            val launchMethod: Method = launchCls.declaredMethods.first { m ->
+                Modifier.isStatic(m.modifiers) &&
+                    m.name == map.coroutinesLaunchMethod &&
+                    m.parameterCount == 5 &&
+                    m.parameterTypes[0] == modeVmScopeField.type &&
+                    m.parameterTypes[1] == modeVmDispatcherField.type
             }.apply { isAccessible = true }
 
             val invokeSuspend = bdnpClass.getDeclaredMethod("invokeSuspend", Any::class.java).apply {
@@ -1470,10 +1696,10 @@ object NativeRobinHooks {
                         val settings = ensureFreshCache()?.first ?: return@runCatching
                         val targetLevel = settings.normalizedThinkingLevel
                         if (!settings.enabled || targetLevel == CompanionSettings.LEVEL_OFF) return@runCatching
-                        if (!bdnmFieldI.getBoolean(bdnm)) return@runCatching
+                        if (!bdnmVisibleField.getBoolean(bdnm)) return@runCatching
 
                         val thisBdnp = chain.thisObject ?: return@runCatching
-                        val surfaceObj = bdnpFieldL.get(thisBdnp)
+                        val surfaceObj = bdnpSurfaceField?.get(thisBdnp)
                         val surfaceStr = ((surfaceObj as? Enum<*>)?.name ?: surfaceObj?.toString()).orEmpty()
                         if (surfaceStr.contains("TASK", ignoreCase = true) ||
                             surfaceStr.contains("AGENT", ignoreCase = true) ||
@@ -1482,9 +1708,9 @@ object NativeRobinHooks {
                             return@runCatching
                         }
 
-                        val bdsu = bdnmFieldG.get(bdnm) ?: return@runCatching
+                        val bdsu = bdnmThinkingField.get(bdnm) ?: return@runCatching
                         @Suppress("UNCHECKED_CAST")
-                        val options = bdsuFieldB.get(bdsu) as? List<Any?> ?: return@runCatching
+                        val options = bdsuOptionsField.get(bdsu) as? List<Any?> ?: return@runCatching
                         if (options.isEmpty()) return@runCatching
 
                         fun matchesTarget(title: String): Boolean {
@@ -1501,20 +1727,20 @@ object NativeRobinHooks {
                         }
 
                         val targetOpt = options.filterNotNull().firstOrNull { opt ->
-                            val disabled = bdstFieldH.getBoolean(opt)
-                            val title = (bdstFieldC.get(opt) as? String)?.trim().orEmpty()
+                            val disabled = bdstDisabledField.getBoolean(opt)
+                            val title = (bdstTitleField.get(opt) as? String)?.trim().orEmpty()
                             !disabled && matchesTarget(title)
                         } ?: return@runCatching
 
-                        val selectedOpt = bdsuFieldA.get(bdsu)
-                        val curId = if (selectedOpt != null) bdstFieldA.getInt(selectedOpt) else -1
-                        val curTitle = if (selectedOpt != null) (bdstFieldC.get(selectedOpt) as? String)?.trim().orEmpty() else ""
-                        val targetId = bdstFieldA.getInt(targetOpt)
-                        val routingVariantId = (bdstFieldB.get(targetOpt) as? String).orEmpty()
+                        val selectedOpt = bdsuSelectedField.get(bdsu)
+                        val curId = if (selectedOpt != null) bdstIdField.getInt(selectedOpt) else -1
+                        val curTitle = if (selectedOpt != null) (bdstTitleField.get(selectedOpt) as? String)?.trim().orEmpty() else ""
+                        val targetId = bdstIdField.getInt(targetOpt)
+                        val routingVariantId = (bdstRoutingField.get(targetOpt) as? String).orEmpty()
 
-                        val modeVm = bdnpFieldG.get(thisBdnp) ?: return@runCatching
-                        val chatCtrl = modeVmFieldP.get(modeVm)?.toString().orEmpty()
-                        val modeCfgHash = bdnmFieldB.get(bdnm)?.hashCode() ?: 0
+                        val modeVm = bdnpVmField.get(thisBdnp) ?: return@runCatching
+                        val chatCtrl = modeVmChatCtrlField?.get(modeVm)?.toString().orEmpty()
+                        val modeCfgHash = bdnmConfigField?.get(bdnm)?.hashCode() ?: 0
                         val scopeKey = "${System.identityHashCode(modeVm)}::$chatCtrl::$modeCfgHash::$targetLevel"
 
                         if (curId == targetId || matchesTarget(curTitle)) {
@@ -1525,9 +1751,10 @@ object NativeRobinHooks {
                         if (autoHighSwitchedScopes.add(scopeKey)) {
                             mainHandler.post {
                                 runCatching {
-                                    val aoek = aoekCtor.newInstance(targetId)
-                                    val invoker = bcypCtor.newInstance(modeVm, 19)
-                                    bcypInvoke.invoke(invoker, aoek, routingVariantId)
+                                    val scope = modeVmScopeField.get(modeVm)
+                                    val dispatcher = modeVmDispatcherField.get(modeVm)
+                                    val block = bdntCtor.newInstance(modeVm, routingVariantId, targetId, null)
+                                    launchMethod.invoke(null, scope, dispatcher, 0, block, 2)
                                     xlog(Log.INFO, "NativeAutoThinking: silently switched '$curTitle' -> '$targetLevel' ($scopeKey)")
                                 }.onFailure { e ->
                                     xlog(Log.WARN, "NativeAutoThinking invoke failed: ${e.message}")
@@ -1540,28 +1767,38 @@ object NativeRobinHooks {
 
             autoHighInstalled.set(true)
             isAutoHighHookActive = true
-            xlog(Log.INFO, "Installed silent native ModeSelectorViewModel Auto High hook")
+            xlog(Log.INFO, "Installed silent native ModeSelectorViewModel Auto High hook (${bdnpClass.name} -> ${bdntClass.name})")
         }.onFailure { t ->
             xlog(Log.WARN, "Native Auto High hook unavailable: ${t.message}")
         }
     }
 
-    private fun installQuotaHooks(module: XposedModule, cl: ClassLoader) {
+    private fun installQuotaHooks(module: XposedModule, cl: ClassLoader, map: RobinHookMap) {
+        if (map.quotaSuccessClass.isEmpty() || map.usageLimitsDataClass.isEmpty() || map.gxuUsageClass.isEmpty()) {
+            return
+        }
         runCatching {
-            val clfqClass = Class.forName("clyi", false, cl)
-            val clggClass = Class.forName("clyy", false, cl)
-            val clgcClass = Class.forName("clyu", false, cl)
+            val clfqClass = Class.forName(map.quotaSuccessClass, false, cl)
+            val clggClass = Class.forName(map.usageLimitsDataClass, false, cl)
+            val clgcClass = Class.forName(map.gxuUsageClass, false, cl)
 
-            val clfqCtor = clfqClass.declaredConstructors.first { it.parameterCount == 3 }.apply { isAccessible = true }
-            val clfqFieldA = clfqClass.getDeclaredField("a").apply { isAccessible = true }
+            val clfqCtor = clfqClass.declaredConstructors.first {
+                it.parameterCount == 3 && it.parameterTypes[0] == clggClass
+            }.apply { isAccessible = true }
+            val clfqDataField = clfqClass.instanceFieldsOfType(clggClass).first()
 
-            val clggFieldA = clggClass.getDeclaredField("a").apply { isAccessible = true }
-            val clggFieldE = clggClass.getDeclaredField("e").apply { isAccessible = true }
+            val clggTierField = clggClass.instanceFieldsOfType(String::class.java).first()
+            val clggListField = clggClass.instanceFieldsOfType(List::class.java).first()
 
-            val clgcFieldB = clgcClass.getDeclaredField("b").apply { isAccessible = true }
-            val clgcFieldC = clgcClass.getDeclaredField("c").apply { isAccessible = true }
-            val clgcFieldD = clgcClass.getDeclaredField("d").apply { isAccessible = true }
-            val clgcFieldF = clgcClass.getDeclaredField("f").apply { isAccessible = true }
+            val clgcPctField = clgcClass.instanceFieldsOfType(Float::class.javaPrimitiveType).first()
+            val clgcStrFields = clgcClass.instanceFieldsOfType(String::class.java)
+            val clgcResetLabelField = clgcStrFields[1]
+            val clgcPoolEnumField = clgcClass.declaredFields.first {
+                !Modifier.isStatic(it.modifiers) && it.type.isEnum
+            }.apply { isAccessible = true }
+            val clgcInstantField = clgcClass.declaredFields.firstOrNull {
+                !Modifier.isStatic(it.modifiers) && it.type.name.contains("Instant")
+            }?.apply { isAccessible = true }
 
             module.hook(clfqCtor)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
@@ -1569,24 +1806,24 @@ object NativeRobinHooks {
                     val res = chain.proceed()
                     runCatching {
                         val clfq = chain.thisObject ?: return@runCatching
-                        val clgg = clfqFieldA.get(clfq) ?: return@runCatching
-                        val tier = (clggFieldA.get(clgg) as? String).orEmpty().trim()
+                        val clgg = clfqDataField.get(clfq) ?: return@runCatching
+                        val tier = (clggTierField.get(clgg) as? String).orEmpty().trim()
                         @Suppress("UNCHECKED_CAST")
-                        val gxuList = clggFieldE.get(clgg) as? List<Any?> ?: return@runCatching
+                        val gxuList = clggListField.get(clgg) as? List<Any?> ?: return@runCatching
 
                         var fiveHour: QuotaWindow? = null
                         var weekly: QuotaWindow? = null
 
                         for (item in gxuList.filterNotNull()) {
                             if (item.javaClass != clgcClass) continue
-                            val rawPct = clgcFieldB.getFloat(item)
+                            val rawPct = clgcPctField.getFloat(item)
                             val usedPct = (if (rawPct <= 1.001f) rawPct * 100f else rawPct)
                                 .roundToInt()
                                 .coerceIn(0, 100)
-                            val resetLabel = (clgcFieldC.get(item) as? String)?.trim()?.takeIf { it.isNotEmpty() }
-                            val poolEnum = clgcFieldD.get(item)
+                            val resetLabel = (clgcResetLabelField.get(item) as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                            val poolEnum = clgcPoolEnumField.get(item)
                             val poolName = ((poolEnum as? Enum<*>)?.name ?: poolEnum?.toString()).orEmpty()
-                            val instantObj = clgcFieldF.get(item)
+                            val instantObj = clgcInstantField?.get(item)
                             val resetAtMs = instantObj?.let { inst ->
                                 runCatching {
                                     inst.javaClass.getMethod("toEpochMilli").invoke(inst) as? Long
@@ -1619,32 +1856,30 @@ object NativeRobinHooks {
                             mainHandler.post { onQuotaCaptured?.invoke(snap) }
                         }
                     }.onFailure { e ->
-                        xlog(Log.WARN, "clfq quota capture error: ${e.message}")
+                        xlog(Log.WARN, "Quota capture error: ${e.message}")
                     }
                     res
                 }
 
-            // Capture Hilt's ViewModelCImpl (`xtx.aS()`) Provider<UsageLimitsViewModel> automatically on Robin startup
-            runCatching {
-                val xtyClass = Class.forName("xtx", false, cl)
-                val mapMethods = xtyClass.declaredMethods.filter { m ->
-                    m.parameterCount == 0 && Map::class.java.isAssignableFrom(m.returnType)
-                }
-                for (mapMethod in mapMethods) {
-                    mapMethod.isAccessible = true
+            if (map.hiltVmMapClass.isNotEmpty() && map.hiltVmMapMethod.isNotEmpty()) {
+                runCatching {
+                    val xtyClass = Class.forName(map.hiltVmMapClass, false, cl)
+                    val mapMethod = xtyClass.declaredMethods.first { m ->
+                        m.name == map.hiltVmMapMethod && m.parameterCount == 0
+                    }.apply { isAccessible = true }
                     module.hook(mapMethod)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept { chain ->
                             val mapRes = chain.proceed()
                             runCatching {
-                                val map = mapRes as? Map<*, *> ?: return@runCatching
-                                val provider = map[USAGE_LIMITS_VM_CLASS] ?: return@runCatching
+                                val vmMap = mapRes as? Map<*, *> ?: return@runCatching
+                                val provider = vmMap[USAGE_LIMITS_VM_CLASS] ?: return@runCatching
                                 val isNewProvider = latestUsageLimitsProvider !== provider
                                 latestUsageLimitsProvider = provider
                                 if (isNewProvider) {
                                     val shouldSchedule = System.currentTimeMillis() - lastQuotaRefreshAtMs > 45_000L
                                     if (shouldSchedule) {
-                                        xlog(Log.INFO, "Captured Hilt UsageLimitsViewModel provider from xty.${mapMethod.name}()")
+                                        xlog(Log.INFO, "Captured Hilt UsageLimitsViewModel provider from ${xtyClass.name}.${mapMethod.name}()")
                                         mainHandler.postDelayed({
                                             val s = ensureFreshCache()?.first
                                             if (s == null || (s.enabled && s.quotaCardEnabled)) {
@@ -1656,14 +1891,14 @@ object NativeRobinHooks {
                             }
                             mapRes
                         }
+                    xlog(Log.INFO, "Installed Hilt ViewModelCImpl (${xtyClass.name}.${mapMethod.name}) provider hook")
+                }.onFailure { t ->
+                    xlog(Log.WARN, "Hilt provider hook skipped: ${t.message}")
                 }
-                xlog(Log.INFO, "Installed Hilt ViewModelCImpl (xty) provider hook (${mapMethods.size} map methods)")
-            }.onFailure { t ->
-                xlog(Log.WARN, "xty Hilt provider hook skipped: ${t.message}")
             }
 
             quotaInstalled.set(true)
-            xlog(Log.INFO, "Installed native UsageLimitsViewModel (clfq) quota hook")
+            xlog(Log.INFO, "Installed native UsageLimitsViewModel (${clfqClass.name}) quota hook")
         }.onFailure { t ->
             xlog(Log.WARN, "Native quota hook unavailable: ${t.message}")
         }
