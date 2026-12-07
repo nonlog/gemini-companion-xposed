@@ -220,6 +220,13 @@ object CompanionBridge {
     @Volatile
     private var remotePrefs: android.content.SharedPreferences? = null
 
+    // Deduplicate read-path sync broadcasts so loadSettings/loadProjects/loadQuota never spam
+    // ACTION_SYNC_STATE every 2.5s when remotePrefs is read-only or unavailable.
+    private val lastSyncedBroadcastTs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    @Volatile
+    private var lastHeartbeatAtMs: Long = 0L
+
     fun setRemotePreferences(prefs: android.content.SharedPreferences?) {
         remotePrefs = prefs
     }
@@ -298,7 +305,11 @@ object CompanionBridge {
                     if (pushTs != localTs) {
                         localPrefs.edit().putLong(localTsKey, pushTs).apply()
                     }
-                    broadcastStateToModule(context, kind, json = localRaw, updatedAt = pushTs)
+                    val prevPushed = lastSyncedBroadcastTs[kind] ?: -1L
+                    if (prevPushed != pushTs) {
+                        lastSyncedBroadcastTs[kind] = pushTs
+                        broadcastStateToModule(context, kind, json = localRaw, updatedAt = pushTs)
+                    }
                 }
                 localRaw
             }
@@ -420,6 +431,8 @@ object CompanionBridge {
 
     fun recordHeartbeat(context: Context, processName: String) {
         val now = System.currentTimeMillis()
+        if (now - lastHeartbeatAtMs < 60_000L) return
+        lastHeartbeatAtMs = now
         val ok = safeCall(context, CompanionProvider.METHOD_HEARTBEAT, processName) != null
         if (!ok) {
             broadcastStateToModule(

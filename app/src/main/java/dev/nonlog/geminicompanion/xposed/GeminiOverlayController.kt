@@ -36,23 +36,43 @@ class GeminiOverlayController(
     private var destroyed = false
     private var syncPending = false
     private var lastDrawerOpen: Boolean? = null
+    private var lastResumeAtMs: Long = 0L
     private var activePreDrawDrawer: ViewGroup? = null
     private var activePreDrawRoot: View? = null
 
     private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
         val d = activePreDrawDrawer
         if (!destroyed && d != null && settings.enabled) {
-            if (settings.quotaCardEnabled) {
-                quotaOverlay.syncPreDrawFrame(d, settings)
-            }
-            if (lastDrawerOpen == true && !NativeRobinHooks.isSideNavHookActive && settings.replaceNotebooks) {
-                projectsOverlay.syncScrollFrame(d, settings)
+            if (d.visibility == View.VISIBLE) {
+                if (lastDrawerOpen != true && !syncPending) {
+                    scheduleSync(delayMs = 16L)
+                }
+                if (settings.quotaCardEnabled) {
+                    quotaOverlay.syncPreDrawFrame(d, settings)
+                }
+                if (lastDrawerOpen == true && !NativeRobinHooks.isSideNavHookActive && settings.replaceNotebooks) {
+                    projectsOverlay.syncScrollFrame(d, settings)
+                }
+            } else {
+                if (lastDrawerOpen == true && !syncPending) {
+                    scheduleSync(delayMs = 16L)
+                }
+                quotaOverlay.hide()
             }
         }
         true
     }
 
     private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
+        val d = activePreDrawDrawer?.takeIf { it.isAttachedToWindow }
+        // CRITICAL: While the sidebar is closed and native ViewModel hooks are active, do ZERO
+        // layout-driven sync or AccessibilityNodeProvider polling so Compose BasicTextField
+        // and Gboard IME focus are never disturbed during typing!
+        if (d != null && d.visibility != View.VISIBLE && lastDrawerOpen == false &&
+            NativeRobinHooks.isQuotaHookActive && NativeRobinHooks.isAutoHighHookActive
+        ) {
+            return@OnGlobalLayoutListener
+        }
         scheduleSync(delayMs = 140L)
     }
 
@@ -161,9 +181,15 @@ class GeminiOverlayController(
     }
 
     fun onResume() {
+        val now = System.currentTimeMillis()
+        if (now - lastResumeAtMs < 600L) return
+        lastResumeAtMs = now
+        val prevSettings = settings
         settings = CompanionBridge.loadSettings(activity)
         bindNativeCallbacks()
-        NativeRobinHooks.notifyStateChanged(activity)
+        if (settings != prevSettings) {
+            NativeRobinHooks.notifyStateChanged(activity)
+        }
         if (settings.enabled && settings.quotaCardEnabled) {
             mainHandler.postDelayed({
                 if (!destroyed && !activity.isFinishing) {
@@ -264,10 +290,16 @@ class GeminiOverlayController(
             quotaOverlay.hide()
             projectsOverlay.hide()
 
-            val allNodes = UiNodeInspector.collectNodes(decor, maxNodes = 180)
-            quotaOverlay.onNativeUsageNodesObserved(allNodes)
-            if (!NativeRobinHooks.isAutoHighHookActive) {
-                autoHighController.maybeEnsureHigh(decor, settings, drawerVisible = false)
+            // Only fall back to AccessibilityNodeProvider scanning on decorView if native ViewModel
+            // hooks failed to install; otherwise NEVER touch Compose semantics on the chat screen!
+            if (!NativeRobinHooks.isQuotaHookActive || !NativeRobinHooks.isAutoHighHookActive) {
+                val allNodes = UiNodeInspector.collectNodes(decor, maxNodes = 180)
+                if (!NativeRobinHooks.isQuotaHookActive) {
+                    quotaOverlay.onNativeUsageNodesObserved(allNodes)
+                }
+                if (!NativeRobinHooks.isAutoHighHookActive) {
+                    autoHighController.maybeEnsureHigh(decor, settings, drawerVisible = false)
+                }
             }
         }
     }

@@ -102,7 +102,7 @@ class QuotaCardOverlay(
     ) {
         lastDrawerNodes = drawerNodes
         if (!settings.enabled || !settings.quotaCardEnabled || !drawerVisible) {
-            badgeContainer?.visibility = View.GONE
+            badgeContainer?.let { hideBadgeSilently(it) }
             return
         }
 
@@ -110,49 +110,59 @@ class QuotaCardOverlay(
         renderBadge(settings)
         val positioned = positionBadgeInStaticFooter(badge, drawerContainer, drawerNodes)
         if (!positioned) {
-            hideBadgeSilently(badge, gone = false)
+            hideBadgeSilently(badge)
             return
         }
-        revealBadgeCleanly(badge)
+        revealBadgeCleanly(badge, drawerContainer)
     }
 
     /**
-     * True 120fps per-frame tracker invoked from decorView's OnPreDrawListener while the sidebar is open.
+     * True 120fps per-frame tracker invoked from decorView's OnPreDrawListener ONLY while the sidebar is open.
      * Anchors strictly to the live native Android `SelectedAccountDisc` host view (`avatarHost`) inside
      * Compose's `AndroidViewsHandler` using local layout coordinates — ZERO `AccessibilityNodeProvider`
-     * polling (which Compose throttles by ~100ms) and ZERO `getBoundsInScreen` math.
-     * Because `badge` is a direct child of `drawerContainer`, Android's RenderThread moves it 1:1 with
-     * `drawerContainer.translationX` during every swipe frame with mathematically zero drift.
+     * polling and ZERO `View.GONE` transitions (which would trigger `requestLayout()` loops on DecorView).
      */
     fun syncPreDrawFrame(drawerContainer: ViewGroup, settings: CompanionSettings) {
         val badge = badgeContainer ?: return
-        if (!settings.enabled || !settings.quotaCardEnabled) {
-            hideBadgeSilently(badge, gone = true)
+        if (!settings.enabled || !settings.quotaCardEnabled || drawerContainer.visibility != View.VISIBLE) {
+            hideBadgeSilently(badge)
             return
         }
         val ok = applyFooterGeometryFromAvatarHost(badge, drawerContainer)
         if (!ok) {
-            hideBadgeSilently(badge, gone = false)
+            hideBadgeSilently(badge)
         } else {
-            revealBadgeCleanly(badge)
+            revealBadgeCleanly(badge, drawerContainer)
         }
     }
 
     fun hide() {
-        badgeContainer?.let { hideBadgeSilently(it, gone = true) }
+        badgeContainer?.let { hideBadgeSilently(it) }
     }
 
-    private fun hideBadgeSilently(badge: LinearLayout, gone: Boolean) {
-        val targetVis = if (gone) View.GONE else View.INVISIBLE
-        if (badge.visibility != targetVis) {
-            badge.visibility = targetVis
+    private fun hideBadgeSilently(badge: LinearLayout) {
+        // CRITICAL: Always use View.INVISIBLE instead of View.GONE!
+        // In Android View.setFlags(), toggling GONE <-> INVISIBLE calls requestLayout() up to DecorView,
+        // firing OnGlobalLayoutListener in an infinite loop and disrupting Compose BasicTextField IME focus.
+        if (badge.isClickable) badge.isClickable = false
+        if (badge.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) {
+            badge.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        if (badge.visibility != View.INVISIBLE) {
+            badge.visibility = View.INVISIBLE
         }
     }
 
-    private fun revealBadgeCleanly(badge: LinearLayout) {
+    private fun revealBadgeCleanly(badge: LinearLayout, drawerContainer: ViewGroup) {
         if (badge.alpha != 1f) badge.alpha = 1f
+        if (!badge.isClickable) badge.isClickable = true
+        if (badge.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_AUTO) {
+            badge.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        }
         if (badge.visibility != View.VISIBLE) {
             badge.visibility = View.VISIBLE
+        }
+        if (drawerContainer.indexOfChild(badge) != drawerContainer.childCount - 1) {
             badge.bringToFront()
         }
     }
@@ -423,7 +433,8 @@ class QuotaCardOverlay(
             background = RippleDrawable(ColorStateList.valueOf(rippleColor), null, mask)
             elevation = 0f
             isClickable = true
-            isFocusable = true
+            isFocusable = false
+            isFocusableInTouchMode = false
             setOnClickListener { showQuotaBottomSheet() }
         }
 

@@ -84,6 +84,10 @@ object NativeRobinHooks {
         private set
 
     @Volatile
+    var isQuotaHookActive: Boolean = false
+        private set
+
+    @Volatile
     var activeHookSummary: String = ""
         private set
 
@@ -1925,9 +1929,10 @@ object NativeRobinHooks {
                         val thisBdnp = chain.thisObject ?: return@runCatching
                         val surfaceObj = bdnpSurfaceField?.get(thisBdnp)
                         val surfaceStr = ((surfaceObj as? Enum<*>)?.name ?: surfaceObj?.toString()).orEmpty()
+                        // Check surface enum directly in memory; NEVER invoke UI AccessibilityNodeProvider
+                        // from ModeSelectorViewModel's coroutine thread (causes semantics/IME churn).
                         if (surfaceStr.contains("TASK", ignoreCase = true) ||
-                            surfaceStr.contains("AGENT", ignoreCase = true) ||
-                            onIsTaskModeActive?.invoke() == true
+                            surfaceStr.contains("AGENT", ignoreCase = true)
                         ) {
                             return@runCatching
                         }
@@ -1964,8 +1969,9 @@ object NativeRobinHooks {
 
                         val modeVm = bdnpVmField.get(thisBdnp) ?: return@runCatching
                         val chatCtrl = modeVmChatCtrlField?.get(modeVm)?.toString().orEmpty()
-                        val modeCfgHash = bdnmConfigField?.get(bdnm)?.hashCode() ?: 0
-                        val scopeKey = "${System.identityHashCode(modeVm)}::$chatCtrl::$modeCfgHash::$targetLevel"
+                        // Scope strictly once per (ModeSelectorViewModel, ChatControllerId, targetLevel)
+                        // without modeCfgHash so composer/input state changes never re-trigger model switching mid-typing!
+                        val scopeKey = "${System.identityHashCode(modeVm)}::$chatCtrl::$targetLevel"
 
                         if (curId == targetId || matchesTarget(curTitle)) {
                             autoHighSwitchedScopes.add(scopeKey)
@@ -2122,6 +2128,7 @@ object NativeRobinHooks {
             }
 
             quotaInstalled.set(true)
+            isQuotaHookActive = true
             xlog(Log.INFO, "Installed native UsageLimitsViewModel (${clfqClass.name}) quota hook")
         }.onFailure { t ->
             xlog(Log.WARN, "Native quota hook unavailable: ${t.message}")
