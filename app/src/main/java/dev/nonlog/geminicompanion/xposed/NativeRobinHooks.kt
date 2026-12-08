@@ -2480,6 +2480,7 @@ object NativeRobinHooks {
         latestMentionCoordinatorRef?.get()?.let { latest ->
             if (candidates.none { it === latest }) candidates.add(latest)
         }
+        var bestShown: Pair<Any, Any>? = null
         var bestAttached: Pair<Any, Any>? = null
         var bestFallback: Pair<Any, Any>? = null
         for (i in candidates.lastIndex downTo 0) {
@@ -2487,10 +2488,11 @@ object NativeRobinHooks {
             val ctrl = runCatching { bridge.controllerField.get(coord) }.getOrNull() ?: continue
             val ed = extractEditTextFromCoordinator(coord, bridge)
             if (preferredEditText != null && ed === preferredEditText) return coord to ctrl
+            if (bestShown == null && ed != null && ed.isAttachedToWindow && ed.isShown) bestShown = coord to ctrl
             if (bestAttached == null && ed != null && ed.isAttachedToWindow) bestAttached = coord to ctrl
             if (bestFallback == null) bestFallback = coord to ctrl
         }
-        return bestAttached ?: bestFallback
+        return bestShown ?: bestAttached ?: bestFallback
     }
 
     private fun extractMentionItemsFromRawData(rawData: Any, bridge: MentionNativeBridge): List<Any> {

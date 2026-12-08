@@ -9,6 +9,7 @@ import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -56,6 +57,7 @@ class QuickMentionOverlay(
     private var buttonRef: WeakReference<FrameLayout>? = null
     private var iconViewRef: WeakReference<ImageView>? = null
     private var lastActionBarRef: WeakReference<ViewGroup>? = null
+    private val mountedBarRefs: MutableList<WeakReference<ViewGroup>> = mutableListOf()
     private var plusHostRef: WeakReference<View>? = null
     private var plusWindowCallback: PlusLongPressWindowCallback? = null
     private var drawerOpen = false
@@ -70,10 +72,12 @@ class QuickMentionOverlay(
     }
 
     fun isAttachedToLiveActionBar(decorView: View?): Boolean {
-        val btn = buttonRef?.get() ?: return false
-        if (!btn.isAttachedToWindow || btn.visibility != View.VISIBLE) return false
         val bar = findComposerActionBar(decorView) ?: return false
-        if (btn.parent !== bar) return false
+        val btn = findTaggedButton(bar) ?: return false
+        if (!btn.isAttachedToWindow || btn.visibility != View.VISIBLE) return false
+        if (buttonRef?.get() !== btn) return false
+        val plus = findPlusButton(bar)
+        if (plus != null && plusHostRef?.get() !== plus) return false
         if (activity.window?.callback !is PlusLongPressWindowCallback) return false
         return true
     }
@@ -84,29 +88,41 @@ class QuickMentionOverlay(
             hide()
             return
         }
-        val bar = findComposerActionBar(decorView) ?: return
-        wirePlusButtonLongPress(bar)
+        val allBars = findAllComposerActionBars(decorView)
+        if (allBars.isEmpty()) return
+        val activeBar = selectActiveActionBar(allBars) ?: return
+        val dark = isDarkTheme(activeBar)
+        val themeChanged = lastDarkMode != dark
 
-        val dark = isDarkTheme(bar)
-        val existing = findTaggedButton(bar) ?: buttonRef?.get()
+        // Mount on every composer action bar (both ZeroState / new chat and ChatHistory / existing
+        // chat live simultaneously inside assistant_robin_conversation_container) so switching
+        // between new and existing chats shows `@` immediately with zero flicker.
+        for (bar in allBars) {
+            ensureButtonMountedOnBar(bar, dark, forceTheme = themeChanged)
+        }
+        lastDarkMode = dark
+        wirePlusButtonLongPress(activeBar)
 
+        val activeBtn = findTaggedButton(activeBar)
+        if (activeBtn != null) {
+            buttonRef = WeakReference(activeBtn)
+            iconViewRef = WeakReference(activeBtn.getChildAt(0) as? ImageView)
+            lastActionBarRef = WeakReference(activeBar)
+        }
+    }
+
+    private fun ensureButtonMountedOnBar(bar: LinearLayout, dark: Boolean, forceTheme: Boolean) {
+        val existing = findTaggedButton(bar)
         if (existing != null && existing.parent === bar) {
-            buttonRef = WeakReference(existing)
-            lastActionBarRef = WeakReference(bar)
-            if (lastDarkMode != dark) {
-                lastDarkMode = dark
-                applyButtonTheme(existing, iconViewRef?.get(), dark, done = false)
+            trackMountedBar(bar)
+            if (forceTheme) {
+                applyButtonTheme(existing, existing.getChildAt(0) as? ImageView, dark, done = false)
             }
             if (existing.visibility != View.VISIBLE) {
                 existing.visibility = View.VISIBLE
             }
             return
         }
-
-        existing?.let { old ->
-            (old.parent as? ViewGroup)?.let { p -> runCatching { p.removeView(old) } }
-        }
-
         val btn = createQuickMentionButton(dark)
         val insertIndex = computeInsertIndex(bar)
         // Trimmed to 32dp width so the `@` icon sits snugly next to `+` without crowding Ask Gemini
@@ -116,12 +132,20 @@ class QuickMentionOverlay(
         }
         runCatching {
             bar.addView(btn, insertIndex.coerceIn(0, bar.childCount), lp)
-            buttonRef = WeakReference(btn)
-            lastActionBarRef = WeakReference(bar)
-            lastDarkMode = dark
+            trackMountedBar(bar)
         }.onFailure { t ->
             Log.w(TAG, "Failed to mount QuickMention button: ${t.message}")
         }
+    }
+
+    private fun trackMountedBar(bar: ViewGroup) {
+        val it = mountedBarRefs.iterator()
+        while (it.hasNext()) {
+            val existing = it.next().get()
+            if (existing == null) it.remove()
+            else if (existing === bar) return
+        }
+        mountedBarRefs.add(WeakReference(bar))
     }
 
     fun hide() {
@@ -141,50 +165,117 @@ class QuickMentionOverlay(
         lastActionBarRef?.get()?.let { bar ->
             findTaggedButton(bar)?.let { stale -> runCatching { bar.removeView(stale) } }
         }
+        for (ref in mountedBarRefs) {
+            ref.get()?.let { bar ->
+                findTaggedButton(bar)?.let { stale -> runCatching { bar.removeView(stale) } }
+            }
+        }
+        mountedBarRefs.clear()
         buttonRef = null
         iconViewRef = null
         lastActionBarRef = null
         lastDarkMode = null
     }
 
-    private fun findComposerActionBar(decorView: View?): LinearLayout? {
-        if (decorView == null) return null
-        val direct = UiNodeInspector.findViewByResourceName(
-            decorView,
-            "assistant_robin_input_collapsed_action_bar",
-        ) as? LinearLayout
-        if (direct != null && direct.isAttachedToWindow && direct.visibility == View.VISIBLE) {
-            return direct
-        }
-        return null
+    private fun isVisiblyOnScreen(view: View?): Boolean {
+        if (view == null || !view.isAttachedToWindow || !view.isShown) return false
+        if (view.width <= 0 || view.height <= 0 || view.alpha <= 0.05f) return false
+        val r = Rect()
+        return view.getGlobalVisibleRect(r) && r.width() > 0 && r.height() > 0
     }
 
-    private fun findComposerEditText(decorView: View?): EditText? {
-        if (decorView == null) return null
-        val direct = UiNodeInspector.findViewByResourceName(
-            decorView,
-            "assistant_robin_input_collapsed_text_half_sheet",
-        ) as? EditText
-        if (direct != null && direct.isAttachedToWindow) return direct
-
-        val container = UiNodeInspector.findViewByResourceName(
-            decorView,
-            "assistant_robin_chat_input_half_sheet",
-        ) ?: UiNodeInspector.findViewByResourceName(
-            decorView,
-            "assistant_robin_chat_input_container",
-        ) ?: decorView
-
+    private fun findAllComposerActionBars(decorView: View?): List<LinearLayout> {
+        if (decorView == null) return emptyList()
+        val out = ArrayList<LinearLayout>(2)
         val queue = ArrayDeque<View>()
-        queue.add(container)
+        queue.add(decorView)
         while (queue.isNotEmpty()) {
             val v = queue.removeFirst()
-            if (v is EditText && v.isShown && v.isEnabled) return v
+            if (v is LinearLayout && v.isAttachedToWindow && v.visibility == View.VISIBLE) {
+                val entryName = if (v.id != View.NO_ID) {
+                    runCatching { v.resources.getResourceEntryName(v.id) }.getOrNull()
+                } else {
+                    null
+                }
+                val isKnownBar = entryName == "assistant_robin_input_collapsed_action_bar" ||
+                    entryName == "assistant_robin_input_expanded_action_bar" ||
+                    (v.orientation == LinearLayout.HORIZONTAL && findPlusButton(v) != null)
+                if (isKnownBar) {
+                    out.add(v)
+                }
+            }
             if (v is ViewGroup) {
                 for (i in 0 until v.childCount) queue.add(v.getChildAt(i))
             }
         }
-        return null
+        return out
+    }
+
+    private fun selectActiveActionBar(bars: List<LinearLayout>): LinearLayout? {
+        if (bars.isEmpty()) return null
+        // Prefer a bar whose `+` button and bar itself are actually visible on screen.
+        val onScreenWithPlus = bars.filter { bar ->
+            isVisiblyOnScreen(bar) && isVisiblyOnScreen(findPlusButton(bar))
+        }
+        if (onScreenWithPlus.isNotEmpty()) return onScreenWithPlus.last()
+        val onScreen = bars.filter { isVisiblyOnScreen(it) }
+        if (onScreen.isNotEmpty()) return onScreen.last()
+        val shown = bars.filter { it.isShown }
+        if (shown.isNotEmpty()) return shown.last()
+        return bars.last()
+    }
+
+    private fun findComposerActionBar(decorView: View?): LinearLayout? {
+        return selectActiveActionBar(findAllComposerActionBars(decorView))
+    }
+
+    private fun findComposerEditText(decorView: View?): EditText? {
+        if (decorView == null) return null
+        // First check inside the active visible composer bar and its immediate input half-sheet
+        // ancestor so we NEVER pick the hidden ZeroState EditText while inside an existing chat.
+        val activeBar = findComposerActionBar(decorView)
+        if (activeBar != null) {
+            var scope: View? = activeBar
+            for (up in 0..3) {
+                val found = findBestEditTextUnder(scope)
+                if (found != null) return found
+                val parent = scope?.parent as? View ?: break
+                val parentName = if (parent.id != View.NO_ID) {
+                    runCatching { parent.resources.getResourceEntryName(parent.id) }.getOrNull()
+                } else {
+                    null
+                }
+                scope = parent
+                if (parentName == "assistant_robin_chat_input_container") break
+            }
+        }
+        return findBestEditTextUnder(decorView)
+    }
+
+    private fun findBestEditTextUnder(root: View?): EditText? {
+        if (root == null) return null
+        val all = ArrayList<EditText>(2)
+        val queue = ArrayDeque<View>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val v = queue.removeFirst()
+            if (v is EditText && v.isAttachedToWindow && v.isEnabled) {
+                all.add(v)
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) queue.add(v.getChildAt(i))
+            }
+        }
+        if (all.isEmpty()) return null
+        val named = all.filter { ed ->
+            ed.id != View.NO_ID && runCatching { ed.resources.getResourceEntryName(ed.id) }.getOrNull() ==
+                "assistant_robin_input_collapsed_text_half_sheet"
+        }
+        named.lastOrNull { isVisiblyOnScreen(it) }?.let { return it }
+        all.lastOrNull { isVisiblyOnScreen(it) }?.let { return it }
+        named.lastOrNull { it.isShown }?.let { return it }
+        all.lastOrNull { it.isShown }?.let { return it }
+        return named.lastOrNull() ?: all.lastOrNull()
     }
 
     private fun findTaggedButton(bar: ViewGroup): FrameLayout? {
@@ -263,11 +354,11 @@ class QuickMentionOverlay(
 
         private fun resolveLivePlusHost(): View? {
             val cached = plusHostRef?.get()
-            if (cached != null && cached.isAttachedToWindow && cached.isShown) return cached
+            if (isVisiblyOnScreen(cached)) return cached
             val bar = findComposerActionBar(activity.window?.decorView) ?: return null
             val fresh = findPlusButton(bar) ?: return null
             plusHostRef = WeakReference(fresh)
-            return fresh.takeIf { it.isAttachedToWindow && it.isShown }
+            return fresh.takeIf { isVisiblyOnScreen(it) || (it.isAttachedToWindow && it.isShown) }
         }
 
         override fun dispatchTouchEvent(event: MotionEvent?): Boolean {
