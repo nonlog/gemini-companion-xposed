@@ -31,6 +31,11 @@ class GeminiOverlayController(
         scheduleSync(delayMs = 40L)
     }
     private val autoHighController = AutoHighController(activity, mainHandler)
+    private val quickMentionOverlay = QuickMentionOverlay(activity, mainHandler) { updated ->
+        settings = updated
+        NativeRobinHooks.notifyStateChanged(activity)
+        scheduleSync(delayMs = 40L)
+    }
 
     private var attached = false
     private var destroyed = false
@@ -71,6 +76,14 @@ class GeminiOverlayController(
         if (d != null && d.visibility != View.VISIBLE && lastDrawerOpen == false &&
             NativeRobinHooks.isQuotaHookActive && NativeRobinHooks.isAutoHighHookActive
         ) {
+            val decor = activity.window?.decorView
+            if (settings.enabled && settings.quickMentionEnabled && !quickMentionOverlay.isAttachedToLiveActionBar(decor)) {
+                mainHandler.post {
+                    if (!destroyed && !activity.isFinishing) {
+                        quickMentionOverlay.attachOrUpdate(activity.window?.decorView, settings)
+                    }
+                }
+            }
             return@OnGlobalLayoutListener
         }
         scheduleSync(delayMs = 140L)
@@ -210,6 +223,7 @@ class GeminiOverlayController(
         }
         quotaOverlay.hide()
         projectsOverlay.hide()
+        quickMentionOverlay.hide()
     }
 
     private fun attachPreDrawListener(drawer: ViewGroup) {
@@ -241,6 +255,7 @@ class GeminiOverlayController(
         if (!settings.enabled) {
             quotaOverlay.hide()
             projectsOverlay.hide()
+            quickMentionOverlay.hide()
             return
         }
 
@@ -289,6 +304,7 @@ class GeminiOverlayController(
             if (drawer == null) detachPreDrawListener()
             quotaOverlay.hide()
             projectsOverlay.hide()
+            quickMentionOverlay.attachOrUpdate(decor, settings)
 
             // Only fall back to AccessibilityNodeProvider scanning on decorView if native ViewModel
             // hooks failed to install; otherwise NEVER touch Compose semantics on the chat screen!

@@ -1,6 +1,14 @@
 package dev.nonlog.geminicompanion.model
 
+import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
+
+data class QuickMentionPreset(
+    val id: String,
+    val label: String,
+    val tools: List<String>,
+)
 
 data class CompanionSettings(
     val enabled: Boolean = true,
@@ -10,6 +18,8 @@ data class CompanionSettings(
     val quotaCardEnabled: Boolean = true,
     val autoThinkingLevel: String = LEVEL_HIGH,
     val showRemainingMode: Boolean = false,
+    val quickMentionEnabled: Boolean = true,
+    val quickMentionPresets: List<QuickMentionPreset> = defaultQuickMentionPresets(),
     val webdavEnabled: Boolean = false,
     val webdavUrl: String = "",
     val webdavUsername: String = "",
@@ -23,6 +33,9 @@ data class CompanionSettings(
 
     val normalizedThinkingLevel: String
         get() = normalizeThinkingLevel(autoThinkingLevel)
+
+    val normalizedQuickMentionPresets: List<QuickMentionPreset>
+        get() = normalizeQuickMentionPresets(quickMentionPresets)
 
     val hasValidWebDav: Boolean
         get() = webdavEnabled && webdavUrl.trim().isNotEmpty()
@@ -42,6 +55,8 @@ data class CompanionSettings(
         put("autoThinkingLevel", normalizedThinkingLevel)
         put("autoHighEnabled", autoHighEnabled)
         put("showRemainingMode", showRemainingMode)
+        put("quickMentionEnabled", quickMentionEnabled)
+        put("quickMentionPresets", presetsToJsonArray(normalizedQuickMentionPresets))
         put("webdavEnabled", webdavEnabled)
         put("webdavUrl", webdavUrl)
         put("webdavUsername", webdavUsername)
@@ -55,6 +70,154 @@ data class CompanionSettings(
         const val LEVEL_OFF = "off"
         const val LEVEL_MEDIUM = "medium"
         const val LEVEL_HIGH = "high"
+
+        fun normalizeMentionName(raw: String?): String =
+            raw.orEmpty()
+                .trim()
+                .replace(Regex("^@+"), "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .lowercase(Locale.US)
+
+        fun defaultQuickMentionPresets(): List<QuickMentionPreset> = listOf(
+            QuickMentionPreset("dual", "Executor + Gemini Dev", listOf("Executor", "Gemini Dev")),
+            QuickMentionPreset("executor", "Executor", listOf("Executor")),
+            QuickMentionPreset("gemini_dev", "Gemini Dev", listOf("Gemini Dev")),
+        )
+
+        fun normalizeQuickMentionPresets(raw: List<QuickMentionPreset>?): List<QuickMentionPreset> {
+            if (raw.isNullOrEmpty()) return defaultQuickMentionPresets()
+            val out = ArrayList<QuickMentionPreset>(raw.size)
+            val seenIds = HashSet<String>()
+            raw.forEachIndexed { idx, item ->
+                val seenTools = HashSet<String>()
+                val cleanTools = ArrayList<String>()
+                for (t in item.tools) {
+                    val cleaned = t.trim().replace(Regex("^@+"), "").replace(Regex("\\s+"), " ").trim()
+                    val norm = normalizeMentionName(cleaned)
+                    if (norm.isNotEmpty() && seenTools.add(norm)) {
+                        cleanTools.add(cleaned)
+                    }
+                }
+                if (cleanTools.isEmpty()) return@forEachIndexed
+                val label = item.label.trim().ifEmpty { cleanTools.joinToString(" + ") }
+                var id = item.id.trim().ifEmpty { "preset_${idx + 1}" }
+                if (!seenIds.add(id)) {
+                    id = "preset_${idx + 1}_${out.size}"
+                    seenIds.add(id)
+                }
+                out.add(QuickMentionPreset(id = id, label = label, tools = cleanTools))
+            }
+            return if (out.isEmpty()) defaultQuickMentionPresets() else out
+        }
+
+        fun parseQuickMentionPresetsText(text: String?): List<QuickMentionPreset> {
+            val lines = text.orEmpty()
+                .split('\n', '\r')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+            val parsed = ArrayList<QuickMentionPreset>()
+            lines.forEachIndexed { idx, line ->
+                val enColon = line.indexOf(':')
+                val zhColon = line.indexOf('：')
+                val splitIdx = when {
+                    enColon > 0 && zhColon > 0 -> minOf(enColon, zhColon)
+                    else -> maxOf(enColon, zhColon)
+                }
+                val label: String
+                val toolsPart: String
+                if (splitIdx > 0) {
+                    label = line.substring(0, splitIdx).trim()
+                    toolsPart = line.substring(splitIdx + 1).trim()
+                } else {
+                    label = ""
+                    toolsPart = line
+                }
+                val tools = toolsPart
+                    .split(Regex("[,，+|]+"))
+                    .map { it.trim().replace(Regex("^@+"), "").replace(Regex("\\s+"), " ").trim() }
+                    .filter { it.isNotEmpty() }
+                if (tools.isNotEmpty()) {
+                    parsed.add(
+                        QuickMentionPreset(
+                            id = "preset_${idx + 1}",
+                            label = label.ifEmpty { tools.joinToString(" + ") },
+                            tools = tools,
+                        )
+                    )
+                }
+            }
+            return normalizeQuickMentionPresets(parsed)
+        }
+
+        fun formatQuickMentionPresetsText(presets: List<QuickMentionPreset>): String =
+            normalizeQuickMentionPresets(presets).joinToString("\n") { p ->
+                "${p.label}: ${p.tools.joinToString(", ")}"
+            }
+
+        fun presetsToJsonArray(presets: List<QuickMentionPreset>): JSONArray = JSONArray().apply {
+            for (p in normalizeQuickMentionPresets(presets)) {
+                put(
+                    JSONObject().apply {
+                        put("id", p.id)
+                        put("label", p.label)
+                        put("tools", JSONArray(p.tools))
+                    }
+                )
+            }
+        }
+
+        fun presetsFromJsonArray(arr: JSONArray?): List<QuickMentionPreset> {
+            if (arr == null || arr.length() == 0) return defaultQuickMentionPresets()
+            val list = ArrayList<QuickMentionPreset>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val toolsArr = obj.optJSONArray("tools") ?: continue
+                val tools = ArrayList<String>(toolsArr.length())
+                for (j in 0 until toolsArr.length()) {
+                    val t = toolsArr.optString(j, "").trim()
+                    if (t.isNotEmpty()) tools.add(t)
+                }
+                if (tools.isNotEmpty()) {
+                    list.add(
+                        QuickMentionPreset(
+                            id = obj.optString("id", "preset_${i + 1}"),
+                            label = obj.optString("label", ""),
+                            tools = tools,
+                        )
+                    )
+                }
+            }
+            return normalizeQuickMentionPresets(list)
+        }
+
+        fun filterPendingMentionTools(
+            requested: List<String>,
+            existingText: CharSequence?,
+        ): Pair<List<String>, List<String>> {
+            val existingNorm = existingText?.toString()
+                .orEmpty()
+                .replace('\uFEFF', ' ')
+                .replace('\uFFFC', ' ')
+                .replace(Regex("\\s+"), " ")
+                .lowercase(Locale.US)
+            val pending = ArrayList<String>()
+            val skipped = ArrayList<String>()
+            val seen = HashSet<String>()
+            for (raw in requested) {
+                val clean = raw.trim().replace(Regex("^@+"), "").replace(Regex("\\s+"), " ").trim()
+                val norm = normalizeMentionName(clean)
+                if (norm.isEmpty() || !seen.add(norm)) continue
+                val escaped = Regex.escape(norm)
+                val alreadyPresent = Regex("""(?:^|\s)@$escaped(?=\s|$|[.,!?;:，。！？])""").containsMatchIn(existingNorm)
+                if (alreadyPresent) {
+                    skipped.add(clean)
+                } else {
+                    pending.add(clean)
+                }
+            }
+            return pending to skipped
+        }
 
         fun normalizeThinkingLevel(raw: String?): String = when (raw?.trim()?.lowercase()) {
             LEVEL_OFF, "0", "false", "none" -> LEVEL_OFF
@@ -80,6 +243,8 @@ data class CompanionSettings(
                     quotaCardEnabled = obj.optBoolean("quotaCardEnabled", true),
                     autoThinkingLevel = level,
                     showRemainingMode = obj.optBoolean("showRemainingMode", false),
+                    quickMentionEnabled = obj.optBoolean("quickMentionEnabled", true),
+                    quickMentionPresets = presetsFromJsonArray(obj.optJSONArray("quickMentionPresets")),
                     webdavEnabled = obj.optBoolean("webdavEnabled", false),
                     webdavUrl = obj.optString("webdavUrl", "").trim(),
                     webdavUsername = obj.optString("webdavUsername", "").trim(),

@@ -123,6 +123,10 @@ class SettingsActivity : ComponentActivity() {
     private var davPath by mutableStateOf("gemini-projects.json")
     private var davSyncing by mutableStateOf(false)
     private var davStatusMsg by mutableStateOf("")
+    private var quickMentionText by mutableStateOf(
+        CompanionSettings.formatQuickMentionPresetsText(CompanionSettings.defaultQuickMentionPresets())
+    )
+    private var quickMentionStatusMsg by mutableStateOf("")
 
     private val importLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@registerForActivityResult
@@ -202,6 +206,7 @@ class SettingsActivity : ComponentActivity() {
         davUser = settings.webdavUsername
         davPass = settings.webdavPassword
         davPath = settings.webdavPath.ifBlank { "gemini-projects.json" }
+        quickMentionText = CompanionSettings.formatQuickMentionPresetsText(settings.normalizedQuickMentionPresets)
     }
 
     private fun updateSettings(transform: (CompanionSettings) -> CompanionSettings) {
@@ -336,7 +341,7 @@ class SettingsActivity : ComponentActivity() {
                             color = MaterialTheme.colorScheme.primaryContainer,
                         ) {
                             Text(
-                                text = "v0.5.0",
+                                text = "v0.9.0",
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Medium,
@@ -402,6 +407,70 @@ class SettingsActivity : ComponentActivity() {
                     desc = "Display remaining quota instead of used percentage",
                     checked = settings.showRemainingMode,
                 ) { v -> updateSettings { it.copy(showRemainingMode = v) } }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                ToggleRow(
+                    title = "Quick @ Tool Button",
+                    desc = "Add @ preset button beside + in chat bar (tap for menu, long-press for #1)",
+                    checked = settings.quickMentionEnabled,
+                ) { v -> updateSettings { it.copy(quickMentionEnabled = v) } }
+            }
+
+            GeminiSectionCard(title = "Quick @ Tool Presets") {
+                Text(
+                    text = "One preset per line: Label: Tool 1, Tool 2. Line 1 is triggered directly on long-press.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = quickMentionText,
+                    onValueChange = { quickMentionText = it },
+                    label = { Text("Presets") },
+                    placeholder = { Text("Executor + Gemini Dev: Executor, Gemini Dev") },
+                    minLines = 3,
+                    maxLines = 6,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (quickMentionStatusMsg.isNotBlank()) {
+                    Text(
+                        text = quickMentionStatusMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val defaults = CompanionSettings.defaultQuickMentionPresets()
+                            quickMentionText = CompanionSettings.formatQuickMentionPresetsText(defaults)
+                            updateSettings { it.copy(quickMentionPresets = defaults) }
+                            quickMentionStatusMsg = "Reset to default presets (${defaults.size})"
+                        },
+                        shape = RoundedCornerShape(99.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Reset Defaults", fontWeight = FontWeight.Medium)
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            val parsed = CompanionSettings.parseQuickMentionPresetsText(quickMentionText)
+                            quickMentionText = CompanionSettings.formatQuickMentionPresetsText(parsed)
+                            updateSettings { it.copy(quickMentionPresets = parsed) }
+                            quickMentionStatusMsg = "Saved ${parsed.size} presets"
+                        },
+                        shape = RoundedCornerShape(99.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Save Presets", fontWeight = FontWeight.Medium)
+                    }
+                }
             }
 
             GeminiSectionCard(title = "WebDAV Sync (Desktop ↔ Android)") {
