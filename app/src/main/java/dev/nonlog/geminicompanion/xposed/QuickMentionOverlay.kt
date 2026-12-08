@@ -9,7 +9,6 @@ import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -18,14 +17,15 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
-import android.text.Spanned
-import android.text.style.ReplacementSpan
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.Window
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -33,23 +33,20 @@ import android.widget.LinearLayout
 import android.widget.Toast
 import dev.nonlog.geminicompanion.model.CompanionSettings
 import dev.nonlog.geminicompanion.model.ProjectIconCatalog
-import dev.nonlog.geminicompanion.model.QuickMentionPreset
 import dev.nonlog.geminicompanion.model.SvgPathRenderer
 import dev.nonlog.geminicompanion.storage.CompanionBridge
 import java.lang.ref.WeakReference
-import java.util.Locale
+import kotlin.math.hypot
 
 /**
- * Injects a native Material 3 `@` quick-mention button into Gemini Android's chat composer bar
- * (`assistant_robin_input_collapsed_action_bar`, immediately beside `gemini_chat_input_plus_btn`).
+ * Mounts a compact native Material 3 `@` quick-mention button beside `gemini_chat_input_plus_btn`
+ * AND wires long-press on the native `+` button to trigger Preset #1 directly.
  *
- * - Pure Android View mount (`isFocusable = false`, `isFocusableInTouchMode = false`) with ZERO
- *   passive `AccessibilityNodeProvider` polling, so Gboard & Compose text focus stay untouched.
- * - Tap: opens a native Lumi bottom sheet listing presets (default: Dual `Executor + Gemini Dev`,
- *   `Executor`, `Gemini Dev`) plus inline preset editor.
- * - Long-press: inserts Preset #1 immediately (default: Dual `Executor + Gemini Dev`).
- * - Inserts ASCII `@` directly via `EditText.editableText.insert(...)`, bypassing Chinese IME
- *   full-width `＠` conversion, then matches & clicks the native suggestion item across windows.
+ * - Uses [NativeRobinHooks.insertQuickMentions] (DexKit-resolved `InputMentionsViewModel` +
+ *   coordinator `bfpa.g(InputMention, MentionAttachmentType)`) so genuine native `@` chips
+ *   are inserted in < 1 ms with zero keyboard requirement and zero popup flicker.
+ * - Tap `@`: opens a native Lumi bottom sheet with presets & inline editor.
+ * - Long-press `@` or long-press `+`: immediately attaches Preset #1 (default: Executor + Gemini Dev).
  */
 class QuickMentionOverlay(
     private val activity: Activity,
@@ -59,16 +56,26 @@ class QuickMentionOverlay(
     private var buttonRef: WeakReference<FrameLayout>? = null
     private var iconViewRef: WeakReference<ImageView>? = null
     private var lastActionBarRef: WeakReference<ViewGroup>? = null
+    private var plusHostRef: WeakReference<View>? = null
+    private var plusWindowCallback: PlusLongPressWindowCallback? = null
+    private var drawerOpen = false
     private var lastDarkMode: Boolean? = null
     private var currentSettings: CompanionSettings = CompanionSettings()
     private var inFlight = false
     private var doneFlashRunnable: Runnable? = null
 
+    fun setDrawerOpen(open: Boolean) {
+        drawerOpen = open
+        if (open) plusWindowCallback?.cancelPending()
+    }
+
     fun isAttachedToLiveActionBar(decorView: View?): Boolean {
         val btn = buttonRef?.get() ?: return false
         if (!btn.isAttachedToWindow || btn.visibility != View.VISIBLE) return false
         val bar = findComposerActionBar(decorView) ?: return false
-        return btn.parent === bar
+        if (btn.parent !== bar) return false
+        if (activity.window?.callback !is PlusLongPressWindowCallback) return false
+        return true
     }
 
     fun attachOrUpdate(decorView: View?, settings: CompanionSettings) {
@@ -78,6 +85,8 @@ class QuickMentionOverlay(
             return
         }
         val bar = findComposerActionBar(decorView) ?: return
+        wirePlusButtonLongPress(bar)
+
         val dark = isDarkTheme(bar)
         val existing = findTaggedButton(bar) ?: buttonRef?.get()
 
@@ -94,18 +103,16 @@ class QuickMentionOverlay(
             return
         }
 
-        // Remove stale instance from any previous action bar before mounting into the new one
         existing?.let { old ->
-            (old.parent as? ViewGroup)?.let { p ->
-                runCatching { p.removeView(old) }
-            }
+            (old.parent as? ViewGroup)?.let { p -> runCatching { p.removeView(old) } }
         }
 
         val btn = createQuickMentionButton(dark)
         val insertIndex = computeInsertIndex(bar)
-        val lp = LinearLayout.LayoutParams(dp(36f), dp(48f)).apply {
+        // Trimmed to 32dp width so the `@` icon sits snugly next to `+` without crowding Ask Gemini
+        val lp = LinearLayout.LayoutParams(dp(32f), dp(48f)).apply {
             gravity = Gravity.CENTER_VERTICAL
-            marginEnd = dp(2f)
+            marginEnd = 0
         }
         runCatching {
             bar.addView(btn, insertIndex.coerceIn(0, bar.childCount), lp)
@@ -120,16 +127,19 @@ class QuickMentionOverlay(
     fun hide() {
         doneFlashRunnable?.let { mainHandler.removeCallbacks(it) }
         doneFlashRunnable = null
+        plusWindowCallback?.let { cb ->
+            cb.cancelPending()
+            val win = activity.window
+            if (win?.callback === cb) { runCatching { win.callback = cb.delegate } }
+        }
+        plusWindowCallback = null
+        plusHostRef = null
         val btn = buttonRef?.get()
         if (btn != null) {
-            (btn.parent as? ViewGroup)?.let { p ->
-                runCatching { p.removeView(btn) }
-            }
+            (btn.parent as? ViewGroup)?.let { p -> runCatching { p.removeView(btn) } }
         }
         lastActionBarRef?.get()?.let { bar ->
-            findTaggedButton(bar)?.let { stale ->
-                runCatching { bar.removeView(stale) }
-            }
+            findTaggedButton(bar)?.let { stale -> runCatching { bar.removeView(stale) } }
         }
         buttonRef = null
         iconViewRef = null
@@ -185,19 +195,161 @@ class QuickMentionOverlay(
         return null
     }
 
-    private fun computeInsertIndex(bar: ViewGroup): Int {
+    private fun findPlusButton(bar: ViewGroup): View? {
         val plusId = bar.resources.getIdentifier("gemini_chat_input_plus_btn", "id", bar.context.packageName)
-        if (plusId != 0) {
-            for (i in 0 until bar.childCount) {
-                if (bar.getChildAt(i).id == plusId) return i + 1
+        for (i in 0 until bar.childCount) {
+            val child = bar.getChildAt(i)
+            if (plusId != 0 && child.id == plusId) return child
+            if (child.id != View.NO_ID) {
+                val entry = runCatching { bar.resources.getResourceEntryName(child.id) }.getOrNull()
+                if (entry == "gemini_chat_input_plus_btn") return child
             }
+        }
+        return null
+    }
+
+    private fun computeInsertIndex(bar: ViewGroup): Int {
+        val plus = findPlusButton(bar)
+        if (plus != null) {
+            val idx = bar.indexOfChild(plus)
+            if (idx >= 0) return idx + 1
         }
         return if (bar.childCount > 0) 1 else 0
     }
 
+    /**
+     * Wires long-press on the native Compose `+` button (`gemini_chat_input_plus_btn`) to trigger
+     * Preset #1 immediately, while keeping normal short-tap `+` 100% intact.
+     */
+    private fun wirePlusButtonLongPress(bar: ViewGroup) {
+        val plusHost = findPlusButton(bar) ?: return
+        plusHostRef = WeakReference(plusHost)
+        val window = activity.window ?: return
+        val currentCb = window.callback ?: return
+        if (currentCb is PlusLongPressWindowCallback) {
+            plusWindowCallback = currentCb
+            return
+        }
+        val wrapped = PlusLongPressWindowCallback(currentCb)
+        window.callback = wrapped
+        plusWindowCallback = wrapped
+        Log.i(TAG, "Installed Window.Callback plus long-press interceptor (plus=${plusHost.javaClass.simpleName})")
+    }
+
+    private inner class PlusLongPressWindowCallback(
+        val delegate: Window.Callback,
+    ) : Window.Callback by delegate {
+        private val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop.toFloat()
+        private val loc = IntArray(2)
+        private var trackingPlus = false
+        private var longPressFired = false
+        private var injectingCancel = false
+        private var downX = 0f
+        private var downY = 0f
+        private var downTimeMs = 0L
+        private var pendingLongPress: Runnable? = null
+
+        fun cancelPending() {
+            pendingLongPress?.let { mainHandler.removeCallbacks(it) }
+            pendingLongPress = null
+            trackingPlus = false
+            longPressFired = false
+        }
+
+        private fun cancelTimerOnly() {
+            pendingLongPress?.let { mainHandler.removeCallbacks(it) }
+            pendingLongPress = null
+        }
+
+        private fun resolveLivePlusHost(): View? {
+            val cached = plusHostRef?.get()
+            if (cached != null && cached.isAttachedToWindow && cached.isShown) return cached
+            val bar = findComposerActionBar(activity.window?.decorView) ?: return null
+            val fresh = findPlusButton(bar) ?: return null
+            plusHostRef = WeakReference(fresh)
+            return fresh.takeIf { it.isAttachedToWindow && it.isShown }
+        }
+
+        override fun dispatchTouchEvent(event: MotionEvent?): Boolean {
+            if (event == null || injectingCancel || !currentSettings.enabled || !currentSettings.quickMentionEnabled) {
+                return delegate.dispatchTouchEvent(event)
+            }
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    cancelPending()
+                    if (!drawerOpen) {
+                        val plus = resolveLivePlusHost()
+                        if (plus != null && plus.width > 0 && plus.height > 0) {
+                            plus.getLocationInWindow(loc)
+                            val x = event.x
+                            val y = event.y
+                            val hit = x >= loc[0] && x <= loc[0] + plus.width &&
+                                y >= loc[1] && y <= loc[1] + plus.height
+                            if (hit) {
+                                trackingPlus = true
+                                downX = x
+                                downY = y
+                                downTimeMs = event.downTime
+                                val task = Runnable {
+                                    pendingLongPress = null
+                                    if (!trackingPlus || drawerOpen || !currentSettings.enabled || !currentSettings.quickMentionEnabled) {
+                                        return@Runnable
+                                    }
+                                    longPressFired = true
+                                    runCatching { plus.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
+                                    val cancelEv = MotionEvent.obtain(
+                                        downTimeMs, SystemClock.uptimeMillis(),
+                                        MotionEvent.ACTION_CANCEL, downX, downY, 0,
+                                    )
+                                    injectingCancel = true
+                                    runCatching { delegate.dispatchTouchEvent(cancelEv) }
+                                    injectingCancel = false
+                                    cancelEv.recycle()
+                                    if (!inFlight) {
+                                        val primary = currentSettings.normalizedQuickMentionPresets.firstOrNull()
+                                        if (primary != null) {
+                                            Log.i(TAG, "Plus button long-press -> inserting preset ${primary.label}")
+                                            insertPresetTools(primary.tools)
+                                        }
+                                    }
+                                }
+                                pendingLongPress = task
+                                mainHandler.postDelayed(task, PLUS_LONG_PRESS_MS)
+                            }
+                        }
+                    }
+                    return delegate.dispatchTouchEvent(event)
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (trackingPlus) { cancelTimerOnly(); trackingPlus = false }
+                    return delegate.dispatchTouchEvent(event)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (trackingPlus) {
+                        if (longPressFired) return true
+                        if (pendingLongPress != null && hypot(event.x - downX, event.y - downY) > touchSlop) {
+                            cancelTimerOnly()
+                            trackingPlus = false
+                        }
+                    }
+                    return delegate.dispatchTouchEvent(event)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    cancelTimerOnly()
+                    val swallow = trackingPlus && longPressFired
+                    trackingPlus = false
+                    longPressFired = false
+                    if (swallow) return true
+                    return delegate.dispatchTouchEvent(event)
+                }
+            }
+            return delegate.dispatchTouchEvent(event)
+        }
+    }
+
     private fun createQuickMentionButton(dark: Boolean): FrameLayout {
         val iconIv = ImageView(activity).apply {
-            setImageDrawable(AtSymbolDrawable(dp(20f)))
+            setImageDrawable(AtSymbolDrawable(dp(19f)))
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             isClickable = false
             isFocusable = false
@@ -212,7 +364,7 @@ class QuickMentionOverlay(
             isLongClickable = true
             isFocusable = false
             isFocusableInTouchMode = false
-            val circleSize = dp(34f)
+            val circleSize = dp(32f)
             addView(
                 iconIv,
                 FrameLayout.LayoutParams(circleSize, circleSize, Gravity.CENTER),
@@ -223,6 +375,7 @@ class QuickMentionOverlay(
             }
             setOnLongClickListener {
                 if (inFlight) return@setOnLongClickListener true
+                runCatching { performHapticFeedback(HapticFeedbackConstants.LONG_PRESS) }
                 val primary = currentSettings.normalizedQuickMentionPresets.firstOrNull()
                 if (primary != null) {
                     insertPresetTools(primary.tools)
@@ -267,19 +420,27 @@ class QuickMentionOverlay(
     }
 
     private fun showPresetPickerSheet() {
+        NativeRobinHooks.warmUpMentionsIfNeeded()
         val presets = currentSettings.normalizedQuickMentionPresets
-        val existingText = findComposerEditText(activity.window?.decorView)?.text
+        val editText = findComposerEditText(activity.window?.decorView)
+        val nativeAttached = NativeRobinHooks.getAttachedMentionNames(editText)
+        val existingText = editText?.text
         val extPaths = ProjectIconCatalog.specFor("extension", 12).paths
 
         GeminiSheetHelper.showBottomSheet(
             activity = activity,
             title = "Quick @ tools",
-            subtitle = "Tap to attach · Long-press @ for #1",
+            subtitle = "Tap to attach · Long-press @ or + for #1",
             edgeToEdgeList = true,
         ) { sheet, body, p ->
             presets.forEachIndexed { idx, preset ->
-                val (pending, _) = CompanionSettings.filterPendingMentionTools(preset.tools, existingText)
-                val allAttached = pending.isEmpty()
+                val allAttached = if (nativeAttached.isNotEmpty()) {
+                    preset.tools.isNotEmpty() && preset.tools.all {
+                        CompanionSettings.normalizeMentionName(it) in nativeAttached
+                    }
+                } else {
+                    CompanionSettings.filterPendingMentionTools(preset.tools, existingText).first.isEmpty()
+                }
                 val trailing = when {
                     allAttached -> "✓"
                     idx == 0 -> "Default"
@@ -296,7 +457,7 @@ class QuickMentionOverlay(
                         highlighted = idx == 0 && !allAttached,
                     ) {
                         sheet.dismiss()
-                        mainHandler.postDelayed({ insertPresetTools(preset.tools) }, 200L)
+                        mainHandler.postDelayed({ insertPresetTools(preset.tools) }, 60L)
                     }
                 )
             }
@@ -323,7 +484,7 @@ class QuickMentionOverlay(
                     icon = AtSymbolDrawable(dp(22f)),
                 ) {
                     sheet.dismiss()
-                    mainHandler.postDelayed({ showEditPresetsSheet() }, 180L)
+                    mainHandler.postDelayed({ showEditPresetsSheet() }, 160L)
                 }
             )
         }
@@ -411,314 +572,31 @@ class QuickMentionOverlay(
             return
         }
 
-        val (pending, skipped) = CompanionSettings.filterPendingMentionTools(tools, editText.text)
-        if (pending.isEmpty()) {
-            focusAndPlaceCaretAtEnd(editText)
-            flashDone()
-            if (skipped.isNotEmpty()) {
-                Log.i(TAG, "QuickMention skipped already attached: $skipped")
-            }
-            return
-        }
-
         inFlight = true
         setVisualState(busy = true, done = false)
 
-        val inserted = ArrayList<String>()
-        val missing = ArrayList<String>()
-
-        fun finishAll() {
+        NativeRobinHooks.insertQuickMentions(tools, editText) { res ->
             inFlight = false
-            focusAndPlaceCaretAtEnd(editText)
-            if (inserted.isNotEmpty() && missing.isEmpty()) {
+            if (res.missing.isEmpty() && (res.inserted.isNotEmpty() || res.skipped.isNotEmpty())) {
                 flashDone()
             } else {
                 setVisualState(busy = false, done = false)
             }
-            if (missing.isNotEmpty()) {
+            if (res.error != null) {
+                Log.w(TAG, "QuickMention native error=${res.error} missing=${res.missing}")
                 Toast.makeText(
                     activity,
-                    "Mention not found: ${missing.joinToString(", ")}",
+                    "Quick @ unavailable (${res.error})",
                     Toast.LENGTH_SHORT,
                 ).show()
-            }
-            Log.i(TAG, "QuickMention complete: inserted=$inserted skipped=$skipped missing=$missing")
-        }
-
-        fun runNext(index: Int) {
-            if (activity.isFinishing || activity.isDestroyed) {
-                inFlight = false
-                return
-            }
-            if (index >= pending.size) {
-                finishAll()
-                return
-            }
-            val toolName = pending[index]
-            insertSingleMention(editText, toolName) { ok ->
-                if (ok) inserted.add(toolName) else missing.add(toolName)
-                mainHandler.postDelayed({ runNext(index + 1) }, 200L)
-            }
-        }
-
-        if (!editText.hasFocus()) {
-            runCatching { editText.requestFocus() }
-            mainHandler.postDelayed({ runNext(0) }, 120L)
-        } else {
-            runNext(0)
-        }
-    }
-
-    private fun insertSingleMention(
-        editText: EditText,
-        toolName: String,
-        onComplete: (Boolean) -> Unit,
-    ) {
-        val editable = editText.text
-        if (editable == null) {
-            onComplete(false)
-            return
-        }
-
-        val insertPos = computeMentionInsertOffset(editable)
-        val needsSpaceAfter = insertPos < editable.length && !editable[insertPos].isWhitespace()
-        val needsSpaceBefore = insertPos > 0 && !editable[insertPos - 1].isWhitespace()
-
-        var atStart = insertPos
-        runCatching {
-            if (needsSpaceBefore) {
-                editable.insert(atStart, " ")
-                atStart += 1
-            }
-            if (needsSpaceAfter) {
-                editable.insert(atStart, " ")
-            }
-            editable.insert(atStart, "@")
-            editText.setSelection((atStart + 1).coerceAtMost(editable.length))
-        }.onFailure { t ->
-            Log.w(TAG, "QuickMention insert '@' failed: ${t.message}")
-            onComplete(false)
-            return
-        }
-
-        var typedQuery = false
-        var injectedLen = 1
-        var attempt = 0
-        val maxAttempts = 14
-
-        fun cleanupInjectedText() {
-            runCatching {
-                val cur = editText.text ?: return
-                val end = (atStart + injectedLen).coerceAtMost(cur.length)
-                if (atStart in 0 until end) {
-                    val slice = cur.subSequence(atStart, end).toString()
-                    if (slice.startsWith("@")) {
-                        cur.delete(atStart, end)
-                    }
-                }
-            }
-        }
-
-        fun pollStep() {
-            if (activity.isFinishing || activity.isDestroyed) {
-                onComplete(false)
-                return
-            }
-            val hit = findMentionSuggestionNode(editText, toolName)
-            if (hit != null) {
-                val clicked = triggerNodeClick(hit)
-                Log.i(TAG, "QuickMention clicked '$toolName': ok=$clicked label='${hit.label}'")
-                if (clicked) {
-                    onComplete(true)
+            } else if (res.missing.isNotEmpty()) {
+                val msg = if (res.availableCount == 0) {
+                    "Connectors still loading — tap again"
                 } else {
-                    cleanupInjectedText()
-                    onComplete(false)
+                    "Mention not found: ${res.missing.joinToString(", ")}"
                 }
-                return
+                Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
             }
-
-            attempt++
-            // After 3 quick checks (~260ms), type the connector name to filter long suggestion lists
-            if (!typedQuery && attempt == 3) {
-                typedQuery = true
-                runCatching {
-                    val cur = editText.text
-                    val afterAt = (atStart + 1).coerceAtMost(cur.length)
-                    if (atStart < cur.length && cur[atStart] == '@') {
-                        cur.insert(afterAt, toolName)
-                        injectedLen = 1 + toolName.length
-                        editText.setSelection((afterAt + toolName.length).coerceAtMost(cur.length))
-                    }
-                }
-            }
-
-            if (attempt >= maxAttempts) {
-                cleanupInjectedText()
-                onComplete(false)
-                return
-            }
-            mainHandler.postDelayed({ pollStep() }, 95L)
-        }
-
-        mainHandler.postDelayed({ pollStep() }, 110L)
-    }
-
-    private fun computeMentionInsertOffset(editable: CharSequence): Int {
-        val len = editable.length
-        if (len == 0) return 0
-        var offset = 0
-
-        if (editable is Spanned) {
-            val spans = editable.getSpans(0, len, ReplacementSpan::class.java)
-            var progressed = true
-            while (progressed && offset < len) {
-                progressed = false
-                for (sp in spans) {
-                    val s = editable.getSpanStart(sp)
-                    val e = editable.getSpanEnd(sp)
-                    if (s == offset && e > offset) {
-                        offset = e
-                        while (offset < len && editable[offset].isWhitespace()) offset++
-                        progressed = true
-                        break
-                    }
-                }
-            }
-        }
-
-        // Also skip leading plain `@Word ` mention tokens if any
-        val str = editable.toString()
-        while (offset < len && str[offset] == '@') {
-            val nextSpace = str.indexOf(' ', offset)
-            if (nextSpace < 0) {
-                offset = len
-                break
-            }
-            offset = nextSpace + 1
-            while (offset < len && str[offset].isWhitespace()) offset++
-        }
-        return offset.coerceIn(0, len)
-    }
-
-    private fun findMentionSuggestionNode(editText: EditText, toolName: String): UiNodeSnapshot? {
-        val target = CompanionSettings.normalizeMentionName(toolName)
-        if (target.isEmpty()) return null
-
-        val editRect = Rect()
-        editText.getGlobalVisibleRect(editRect)
-        val decor = activity.window?.decorView
-        val historyView = UiNodeInspector.findViewByResourceName(decor, "assistant_robin_chat_history_list")
-        val headerView = UiNodeInspector.findViewByResourceName(decor, "assistant_robin_chat_header_container")
-        val drawerView = UiNodeInspector.findViewByResourceName(decor, "assistant_robin_side_nav_host_drawer_container")
-        val ownBtn = buttonRef?.get()
-
-        // Inspect popup/overlay windows on top FIRST, then activity decorView
-        val roots = UiNodeInspector.getAllRootViews()
-        val orderedRoots = ArrayList<View>(roots.size + 1)
-        for (i in roots.indices.reversed()) {
-            val r = roots[i]
-            if (r !== decor && r.visibility == View.VISIBLE) orderedRoots.add(r)
-        }
-        if (decor != null) orderedRoots.add(decor)
-
-        var bestPartial: UiNodeSnapshot? = null
-
-        for (root in orderedRoots) {
-            val nodes = UiNodeInspector.collectNodes(root, maxNodes = 260)
-            for (n in nodes) {
-                val vr = n.viewRef
-                if (vr === editText || vr === ownBtn) continue
-                if (isDescendantOf(vr, historyView) || isDescendantOf(vr, headerView) || isDescendantOf(vr, drawerView)) {
-                    continue
-                }
-                // Skip text echoed inside the composer input itself
-                if (!editRect.isEmpty && editRect.contains(n.bounds)) continue
-
-                val isActionable = n.clickable || n.clickableVirtualId != null || hasClickableAncestor(vr)
-                if (!isActionable) continue
-
-                val matchRank = matchToolCandidate(n, target)
-                if (matchRank == 2) return n
-                if (matchRank == 1 && bestPartial == null) bestPartial = n
-            }
-        }
-        return bestPartial
-    }
-
-    private fun matchToolCandidate(node: UiNodeSnapshot, targetNorm: String): Int {
-        val rawCandidates = listOf(node.text, node.contentDesc)
-        for (raw in rawCandidates) {
-            if (raw.isBlank()) continue
-            val firstLine = raw.lineSequence().firstOrNull()?.trim().orEmpty()
-            val commaHead = firstLine.substringBefore(',').trim()
-            val normFull = CompanionSettings.normalizeMentionName(raw)
-            val normLine = CompanionSettings.normalizeMentionName(firstLine)
-            val normHead = CompanionSettings.normalizeMentionName(commaHead)
-
-            if (normLine == "connectors" || normLine == "skills" || normLine.startsWith("view all")) {
-                continue
-            }
-            if (normFull == targetNorm || normLine == targetNorm || normHead == targetNorm) {
-                return 2
-            }
-            if (normLine.startsWith("$targetNorm ") || normFull.contains(targetNorm)) {
-                return 1
-            }
-        }
-        return 0
-    }
-
-    private fun triggerNodeClick(node: UiNodeSnapshot): Boolean {
-        if (node.performClick()) return true
-        val vr = node.viewRef
-        if (vr != null && !node.bounds.isEmpty) {
-            val root = vr.rootView ?: vr
-            val rootLoc = IntArray(2)
-            root.getLocationOnScreen(rootLoc)
-            val x = (node.bounds.centerX() - rootLoc[0]).toFloat()
-            val y = (node.bounds.centerY() - rootLoc[1]).toFloat()
-            if (x >= 0f && y >= 0f) {
-                val now = SystemClock.uptimeMillis()
-                val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0)
-                val up = MotionEvent.obtain(now, now + 35L, MotionEvent.ACTION_UP, x, y, 0)
-                val dispatched = runCatching {
-                    root.dispatchTouchEvent(down)
-                    root.dispatchTouchEvent(up)
-                }.getOrDefault(false)
-                down.recycle()
-                up.recycle()
-                if (dispatched) return true
-            }
-        }
-        return false
-    }
-
-    private fun hasClickableAncestor(view: View?): Boolean {
-        var cur: View? = view
-        for (i in 0..4) {
-            if (cur == null) return false
-            if (cur.isClickable) return true
-            cur = cur.parent as? View
-        }
-        return false
-    }
-
-    private fun isDescendantOf(child: View?, ancestor: View?): Boolean {
-        if (child == null || ancestor == null) return false
-        var cur: Any? = child
-        var guard = 0
-        while (cur is View && guard < 18) {
-            if (cur === ancestor) return true
-            cur = cur.parent
-            guard++
-        }
-        return false
-    }
-
-    private fun focusAndPlaceCaretAtEnd(editText: EditText) {
-        runCatching {
-            editText.requestFocus()
-            editText.setSelection(editText.text?.length ?: 0)
         }
     }
 
@@ -747,9 +625,6 @@ class QuickMentionOverlay(
         activity.resources.displayMetrics,
     ).toInt()
 
-    /**
-     * Crisp Material 3 stroked `@` symbol drawable (matches Web SVG geometry 1:1).
-     */
     private class AtSymbolDrawable(
         private val intrinsicPx: Int,
     ) : Drawable() {
@@ -775,14 +650,11 @@ class QuickMentionOverlay(
             val scale = side / 24f
             paint.strokeWidth = (1.9f * scale).coerceAtLeast(1.5f)
 
-            // Inner circle (cx=12, cy=12, r=4)
             canvas.drawCircle(cx, cy, 4f * scale, paint)
 
-            // Outer open ring: from 0 deg clockwise to ~315 deg (leaving bottom-right gap)
             val rOuter = 9.2f * scale
             outerArc.set(cx - rOuter, cy - rOuter, cx + rOuter, cy + rOuter)
             path.reset()
-            // Start at (16, 8) -> down to (16, 13) -> bottom curve to (21.2, 13) -> up to (21.2, 12) -> arc around to bottom-right
             val innerRightX = cx + 4f * scale
             val outerRightX = cx + rOuter
             path.moveTo(innerRightX, cy - 4f * scale)
@@ -816,5 +688,6 @@ class QuickMentionOverlay(
     companion object {
         private const val TAG = "GeminiCompanion"
         private const val BUTTON_TAG = "gxu_quick_mention_btn"
+        private const val PLUS_LONG_PRESS_MS = 420L
     }
 }

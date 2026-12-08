@@ -73,6 +73,15 @@ data class RobinHookMap(
     val quotaSuccessClass: String,
     val hiltVmMapClass: String,
     val hiltVmMapMethod: String,
+    // 6. Native @ Mentions (InputMentionsViewModel + Coordinator)
+    val mentionCoordinatorClass: String = "",
+    val mentionCoordinatorAttachMethod: String = "",
+    val mentionCoordinatorSelectMethod: String = "",
+    val mentionCoordinatorGetVmMethod: String = "",
+    val mentionDataClass: String = "",
+    val rawMentionsDataClass: String = "",
+    val mentionsLoadedClass: String = "",
+    val mentionsCacheClass: String = "",
 ) {
     fun toJsonString(): String = JSONObject().apply {
         put("schemaVersion", schemaVersion)
@@ -126,10 +135,19 @@ data class RobinHookMap(
         put("quotaSuccessClass", quotaSuccessClass)
         put("hiltVmMapClass", hiltVmMapClass)
         put("hiltVmMapMethod", hiltVmMapMethod)
+
+        put("mentionCoordinatorClass", mentionCoordinatorClass)
+        put("mentionCoordinatorAttachMethod", mentionCoordinatorAttachMethod)
+        put("mentionCoordinatorSelectMethod", mentionCoordinatorSelectMethod)
+        put("mentionCoordinatorGetVmMethod", mentionCoordinatorGetVmMethod)
+        put("mentionDataClass", mentionDataClass)
+        put("rawMentionsDataClass", rawMentionsDataClass)
+        put("mentionsLoadedClass", mentionsLoadedClass)
+        put("mentionsCacheClass", mentionsCacheClass)
     }.toString()
 
     companion object {
-        const val SCHEMA_VERSION = 1
+        const val SCHEMA_VERSION = 2
 
         fun fromJsonString(raw: String): RobinHookMap? = runCatching {
             val o = JSONObject(raw)
@@ -181,6 +199,14 @@ data class RobinHookMap(
                 quotaSuccessClass = o.optString("quotaSuccessClass", ""),
                 hiltVmMapClass = o.optString("hiltVmMapClass", ""),
                 hiltVmMapMethod = o.optString("hiltVmMapMethod", ""),
+                mentionCoordinatorClass = o.optString("mentionCoordinatorClass", ""),
+                mentionCoordinatorAttachMethod = o.optString("mentionCoordinatorAttachMethod", ""),
+                mentionCoordinatorSelectMethod = o.optString("mentionCoordinatorSelectMethod", ""),
+                mentionCoordinatorGetVmMethod = o.optString("mentionCoordinatorGetVmMethod", ""),
+                mentionDataClass = o.optString("mentionDataClass", ""),
+                rawMentionsDataClass = o.optString("rawMentionsDataClass", ""),
+                mentionsLoadedClass = o.optString("mentionsLoadedClass", ""),
+                mentionsCacheClass = o.optString("mentionsCacheClass", ""),
             )
         }.getOrNull()
     }
@@ -193,6 +219,12 @@ object RobinDexResolver {
         "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.chat.ModeSelectorViewModel"
     private const val USAGE_LIMITS_VM_CLASS =
         "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.usagelimits.UsageLimitsViewModel"
+    private const val INPUT_MENTIONS_VM_CLASS =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.mentions.InputMentionsViewModel"
+    private const val MENTION_ATTACHMENT_TYPE_CLASS =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.mentions.MentionAttachmentType"
+    private const val MENTION_SURFACE_CLASS =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.mentions.MentionSurface"
 
     private val nativeLoaded = AtomicBoolean(false)
     private val resolveLock = Any()
@@ -425,6 +457,10 @@ object RobinDexResolver {
                         "thinkingOption" to listOf("ThinkingLevelOption(id="),
                         "usageLimitsData" to listOf("UsageLimitsData(userTier="),
                         "gxuUsage" to listOf("GxuUsage(title="),
+                        "mentionData" to listOf("InputMention(id="),
+                        "rawMentionsData" to listOf("RawMentionsData(mentions="),
+                        "mentionsLoaded" to listOf("Loaded(rawData="),
+                        "mentionsCache" to listOf("Ma-Robin-MentionsCache"),
                     ),
                     StringMatchType.StartsWith,
                 )
@@ -663,6 +699,68 @@ object RobinDexResolver {
                 logger(Log.WARN, "DexKit Hilt provider sub-resolve warning: ${e.message}", null)
             }
 
+            // 6. Native @ Mentions (InputMentionsViewModel + Coordinator)
+            val mentionDataName = optSingle("mentionData")
+            val rawMentionsDataName = optSingle("rawMentionsData")
+            val mentionsLoadedName = if (rawMentionsDataName.isNotEmpty()) {
+                val rawCls = runCatching { Class.forName(rawMentionsDataName, false, cl) }.getOrNull()
+                batch["mentionsLoaded"].orEmpty().firstOrNull { cd ->
+                    rawCls == null || runCatching {
+                        Class.forName(cd.name, false, cl).declaredFields.any {
+                            !Modifier.isStatic(it.modifiers) && it.type == rawCls
+                        }
+                    }.getOrDefault(false)
+                }?.name ?: optSingle("mentionsLoaded")
+            } else {
+                optSingle("mentionsLoaded")
+            }
+            val mentionsCacheName = runCatching {
+                val vmCls = Class.forName(INPUT_MENTIONS_VM_CLASS, false, cl)
+                val vmFieldTypes = vmCls.declaredFields
+                    .filter { !Modifier.isStatic(it.modifiers) }
+                    .map { it.type.name }
+                    .toSet()
+                batch["mentionsCache"].orEmpty().firstOrNull { it.name in vmFieldTypes }?.name
+                    ?: optSingle("mentionsCache")
+            }.getOrDefault(optSingle("mentionsCache"))
+
+            var mentionCoordinatorClass = ""
+            var mentionCoordinatorAttachMethod = ""
+            var mentionCoordinatorSelectMethod = ""
+            var mentionCoordinatorGetVmMethod = ""
+            if (mentionDataName.isNotEmpty()) {
+                runCatching {
+                    val vmCls = Class.forName(INPUT_MENTIONS_VM_CLASS, false, cl)
+                    val selectCandidates = kit.findMethod {
+                        matcher {
+                            returnType("void")
+                            paramTypes(mentionDataName, MENTION_ATTACHMENT_TYPE_CLASS)
+                        }
+                    }
+                    for (cand in selectCandidates) {
+                        val cls = runCatching { Class.forName(cand.className, false, cl) }.getOrNull() ?: continue
+                        if (cls.isInterface) continue
+                        val getVm = cls.declaredMethods.firstOrNull { m ->
+                            !Modifier.isStatic(m.modifiers) &&
+                                m.parameterCount == 0 &&
+                                m.returnType == vmCls
+                        } ?: continue
+                        val attachM = cls.declaredMethods.firstOrNull { m ->
+                            !Modifier.isStatic(m.modifiers) &&
+                                m.returnType == Void.TYPE &&
+                                m.parameterTypes.any { it.name == MENTION_SURFACE_CLASS }
+                        } ?: continue
+                        mentionCoordinatorClass = cls.name
+                        mentionCoordinatorSelectMethod = cand.methodName
+                        mentionCoordinatorAttachMethod = attachM.name
+                        mentionCoordinatorGetVmMethod = getVm.name
+                        break
+                    }
+                }.onFailure { e ->
+                    logger(Log.WARN, "DexKit Mentions sub-resolve warning: ${e.message}", null)
+                }
+            }
+
             RobinHookMap(
                 fingerprint = fingerprint,
                 hostVersionName = hostVersionName,
@@ -709,6 +807,14 @@ object RobinDexResolver {
                 quotaSuccessClass = quotaSuccessName,
                 hiltVmMapClass = hiltVmMapClass,
                 hiltVmMapMethod = hiltVmMapMethod,
+                mentionCoordinatorClass = mentionCoordinatorClass,
+                mentionCoordinatorAttachMethod = mentionCoordinatorAttachMethod,
+                mentionCoordinatorSelectMethod = mentionCoordinatorSelectMethod,
+                mentionCoordinatorGetVmMethod = mentionCoordinatorGetVmMethod,
+                mentionDataClass = mentionDataName,
+                rawMentionsDataClass = rawMentionsDataName,
+                mentionsLoadedClass = mentionsLoadedName,
+                mentionsCacheClass = mentionsCacheName,
             )
         }
     }

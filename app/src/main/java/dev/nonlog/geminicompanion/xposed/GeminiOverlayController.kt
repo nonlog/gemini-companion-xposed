@@ -297,6 +297,7 @@ class GeminiOverlayController(
         if (drawer != null) {
             attachPreDrawListener(drawer)
         }
+        quickMentionOverlay.setDrawerOpen(drawerOpen)
         if (drawer != null && drawerOpen) {
             quotaOverlay.attachOrUpdate(drawer, drawerNodes, settings, drawerVisible = true)
             projectsOverlay.attachOrUpdate(drawer, drawerNodes, settings, drawerVisible = true)

@@ -5,8 +5,12 @@ import android.content.Context
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Selection
+import android.text.TextWatcher
 import android.util.Log
 import android.view.View
+import android.widget.EditText
+import java.lang.ref.WeakReference
 import dev.nonlog.geminicompanion.model.CompanionSettings
 import dev.nonlog.geminicompanion.model.ProjectIconCatalog
 import dev.nonlog.geminicompanion.model.ProjectStoreState
@@ -39,6 +43,48 @@ object NativeRobinHooks {
         "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.usagelimits.UsageLimitsViewModel"
     private const val CUSTOMIZE_VM_CLASS =
         "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.customize.CustomizeViewModel"
+    private const val INPUT_MENTIONS_VM_CLASS =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.mentions.InputMentionsViewModel"
+    private const val TAGGED_INPUT_MENTION_CLASS =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.mentions.TaggedInputMention"
+    private const val TAG_SYMBOL_CLASS =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.mentions.TagSymbol"
+    private const val MENTION_ATTACHMENT_TYPE_CLASS =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.mentions.MentionAttachmentType"
+    private const val MENTION_SURFACE_CLASS =
+        "com.google.android.apps.search.assistant.surfaces.voice.robin.ui.mentions.MentionSurface"
+
+    data class NativeMentionInsertResult(
+        val inserted: List<String>,
+        val skipped: List<String>,
+        val missing: List<String>,
+        val availableCount: Int,
+        val error: String? = null,
+    )
+
+    private class MentionNativeBridge(
+        val coordClass: Class<*>,
+        val selectMethod: Method,
+        val getVmMethod: Method,
+        val controllerField: Field,
+        val controllerGetMentionsMethod: Method,
+        val mentionDataClass: Class<*>,
+        val mentionDataStrFields: List<Field>,
+        val mentionDataListFields: List<Field>,
+        val mentionDataObjFields: List<Field>,
+        val rawMentionsDataClass: Class<*>,
+        val rawMentionsListFields: List<Field>,
+        val mentionsLoadedClass: Class<*>,
+        val loadedRawDataField: Field,
+        val mentionsCacheClass: Class<*>?,
+        val vmCacheField: Field?,
+        val cacheRefreshMethod: Method?,
+        val attachmentTypeClass: Class<*>,
+        val taggedMentionClass: Class<*>,
+        val taggedMentionStrFields: List<Field>,
+        val tagSymbolClass: Class<*>,
+        val tagSymbolAt: Any,
+    )
 
     data class FoldedQuickLink(
         val enumName: String,
@@ -67,6 +113,7 @@ object NativeRobinHooks {
     private val autoHighInstalled = AtomicBoolean(false)
     private val quotaInstalled = AtomicBoolean(false)
     private val customizeConnectorsInstalled = AtomicBoolean(false)
+    private val mentionsInstalled = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
@@ -86,6 +133,31 @@ object NativeRobinHooks {
     @Volatile
     var isQuotaHookActive: Boolean = false
         private set
+
+    @Volatile
+    var isMentionsHookActive: Boolean = false
+        private set
+
+    @Volatile
+    private var mentionBridge: MentionNativeBridge? = null
+
+    @Volatile
+    private var latestMentionCoordinatorRef: WeakReference<Any>? = null
+
+    @Volatile
+    private var latestMentionEditTextRef: WeakReference<EditText>? = null
+
+    private val mentionCoordinatorRefs: MutableList<WeakReference<Any>> =
+        Collections.synchronizedList(ArrayList())
+
+    @Volatile
+    private var cachedMentionItems: List<Any> = emptyList()
+
+    @Volatile
+    private var cachedMentionItemsAtMs: Long = 0L
+
+    @Volatile
+    private var cachedMentionAccount: String = ""
 
     @Volatile
     var activeHookSummary: String = ""
@@ -532,7 +604,7 @@ object NativeRobinHooks {
         if (!RobinDexResolver.isRobinEligibleProcess(processName)) return
         val ctx = appContext ?: return
         if (sideNavInstalled.get() && composeMenuInstalled.get() && threadSheetInstalled.get() &&
-            autoHighInstalled.get() && quotaInstalled.get()
+            autoHighInstalled.get() && quotaInstalled.get() && mentionsInstalled.get()
         ) {
             return
         }
@@ -543,6 +615,7 @@ object NativeRobinHooks {
         if (!threadSheetInstalled.get()) installThreadSheetHooks(module, classLoader, map)
         if (!autoHighInstalled.get()) installAutoHighHooks(module, classLoader, map)
         if (!quotaInstalled.get()) installQuotaHooks(module, classLoader, map)
+        if (!mentionsInstalled.get()) installMentionsHooks(module, classLoader, map)
         if (!customizeConnectorsInstalled.get()) installCustomizeConnectorsTabHook(module, classLoader)
 
         val okCount = listOf(
@@ -551,8 +624,9 @@ object NativeRobinHooks {
             threadSheetInstalled.get(),
             autoHighInstalled.get(),
             quotaInstalled.get(),
+            mentionsInstalled.get(),
         ).count { it }
-        activeHookSummary = "DexKit $okCount/5 (${map.hostVersionName})"
+        activeHookSummary = "DexKit $okCount/6 (${map.hostVersionName})"
     }
 
     private fun findStateGetterMethod(mutableStateClass: Class<*>): Method? {
@@ -2132,6 +2206,814 @@ object NativeRobinHooks {
             xlog(Log.INFO, "Installed native UsageLimitsViewModel (${clfqClass.name}) quota hook")
         }.onFailure { t ->
             xlog(Log.WARN, "Native quota hook unavailable: ${t.message}")
+        }
+    }
+
+    private fun installMentionsHooks(module: XposedModule, cl: ClassLoader, map: RobinHookMap) {
+        if (map.mentionCoordinatorClass.isEmpty() ||
+            map.mentionCoordinatorAttachMethod.isEmpty() ||
+            map.mentionCoordinatorSelectMethod.isEmpty() ||
+            map.mentionCoordinatorGetVmMethod.isEmpty() ||
+            map.mentionDataClass.isEmpty() ||
+            map.rawMentionsDataClass.isEmpty() ||
+            map.mentionsLoadedClass.isEmpty()
+        ) {
+            xlog(Log.WARN, "Native mentions hook skipped: incomplete DexKit map")
+            return
+        }
+        runCatching {
+            val coordClass = Class.forName(map.mentionCoordinatorClass, false, cl)
+            val vmClass = Class.forName(INPUT_MENTIONS_VM_CLASS, false, cl)
+            val mentionDataClass = Class.forName(map.mentionDataClass, false, cl)
+            val rawMentionsDataClass = Class.forName(map.rawMentionsDataClass, false, cl)
+            val mentionsLoadedClass = Class.forName(map.mentionsLoadedClass, false, cl)
+            val attachmentTypeClass = Class.forName(MENTION_ATTACHMENT_TYPE_CLASS, false, cl)
+            val taggedMentionClass = Class.forName(TAGGED_INPUT_MENTION_CLASS, false, cl)
+            val tagSymbolClass = Class.forName(TAG_SYMBOL_CLASS, false, cl)
+            val mentionsCacheClass = map.mentionsCacheClass.takeIf { it.isNotEmpty() }?.let {
+                runCatching { Class.forName(it, false, cl) }.getOrNull()
+            }
+
+            val selectMethod = coordClass.getDeclaredMethod(
+                map.mentionCoordinatorSelectMethod,
+                mentionDataClass,
+                attachmentTypeClass,
+            ).apply { isAccessible = true }
+
+            val getVmMethod = coordClass.getDeclaredMethod(map.mentionCoordinatorGetVmMethod)
+                .apply { isAccessible = true }
+
+            val attachMethod = coordClass.declaredMethods.first { m ->
+                !Modifier.isStatic(m.modifiers) &&
+                    m.name == map.mentionCoordinatorAttachMethod &&
+                    m.parameterTypes.any { it.name == MENTION_SURFACE_CLASS }
+            }.apply { isAccessible = true }
+
+            val controllerField = coordClass.declaredFields.first { f ->
+                !Modifier.isStatic(f.modifiers) &&
+                    f.type.declaredMethods.any { m ->
+                        m.parameterCount == 2 &&
+                            m.parameterTypes[0] == mentionDataClass &&
+                            m.parameterTypes[1] == attachmentTypeClass
+                    }
+            }.apply { isAccessible = true }
+
+            val controllerGetMentionsMethod = controllerField.type.declaredMethods.first { m ->
+                !Modifier.isStatic(m.modifiers) &&
+                    m.parameterCount == 0 &&
+                    m.returnType == List::class.java
+            }.apply { isAccessible = true }
+
+            val mentionDataStrFields = mentionDataClass.instanceFieldsOfType(String::class.java)
+            val mentionDataListFields = mentionDataClass.instanceFieldsOfType(List::class.java)
+            val mentionDataObjFields = mentionDataClass.declaredFields.filter { f ->
+                !Modifier.isStatic(f.modifiers) &&
+                    !f.type.isPrimitive &&
+                    f.type != String::class.java &&
+                    f.type != List::class.java &&
+                    f.type != Set::class.java &&
+                    f.type != Integer::class.java
+            }.onEach { it.isAccessible = true }
+
+            val rawMentionsListFields = rawMentionsDataClass.instanceFieldsOfType(List::class.java)
+            val loadedRawDataField = mentionsLoadedClass.instanceFieldsOfType(rawMentionsDataClass).first()
+
+            val vmCacheField = mentionsCacheClass?.let { c ->
+                vmClass.instanceFieldsOfType(c).firstOrNull()
+            }
+            val cacheRefreshMethod = mentionsCacheClass?.declaredMethods?.firstOrNull { m ->
+                !Modifier.isStatic(m.modifiers) &&
+                    m.parameterCount == 0 &&
+                    m.returnType == Void.TYPE
+            }?.apply { isAccessible = true }
+
+            val taggedMentionStrFields = taggedMentionClass.instanceFieldsOfType(String::class.java)
+            val tagSymbolEnums = tagSymbolClass.enumConstants ?: error("TagSymbol has no enum constants")
+            val tagSymbolCharField = tagSymbolClass.declaredFields.firstOrNull {
+                !Modifier.isStatic(it.modifiers) && it.type == Char::class.javaPrimitiveType
+            }?.apply { isAccessible = true }
+            val tagSymbolAt = tagSymbolEnums.firstOrNull { c ->
+                tagSymbolCharField != null && runCatching { tagSymbolCharField.getChar(c) == '@' }.getOrDefault(false)
+            } ?: tagSymbolEnums[0]
+
+            val bridge = MentionNativeBridge(
+                coordClass = coordClass,
+                selectMethod = selectMethod,
+                getVmMethod = getVmMethod,
+                controllerField = controllerField,
+                controllerGetMentionsMethod = controllerGetMentionsMethod,
+                mentionDataClass = mentionDataClass,
+                mentionDataStrFields = mentionDataStrFields,
+                mentionDataListFields = mentionDataListFields,
+                mentionDataObjFields = mentionDataObjFields,
+                rawMentionsDataClass = rawMentionsDataClass,
+                rawMentionsListFields = rawMentionsListFields,
+                mentionsLoadedClass = mentionsLoadedClass,
+                loadedRawDataField = loadedRawDataField,
+                mentionsCacheClass = mentionsCacheClass,
+                vmCacheField = vmCacheField,
+                cacheRefreshMethod = cacheRefreshMethod,
+                attachmentTypeClass = attachmentTypeClass,
+                taggedMentionClass = taggedMentionClass,
+                taggedMentionStrFields = taggedMentionStrFields,
+                tagSymbolClass = tagSymbolClass,
+                tagSymbolAt = tagSymbolAt,
+            )
+            mentionBridge = bridge
+
+            val loadedCtor = mentionsLoadedClass.declaredConstructors.firstOrNull { ctor ->
+                ctor.parameterCount == 1 && ctor.parameterTypes[0] == rawMentionsDataClass
+            }?.apply { isAccessible = true }
+            if (loadedCtor != null) {
+                module.hook(loadedCtor)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val res = chain.proceed()
+                        runCatching {
+                            val rawData = chain.getArg(0) ?: return@runCatching
+                            val items = extractMentionItemsFromRawData(rawData, bridge)
+                            if (items.isNotEmpty()) {
+                                updateCachedMentionItems(items, source = "Loaded.<init>")
+                            }
+                        }
+                        res
+                    }
+            }
+
+            module.hook(attachMethod)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val res = chain.proceed()
+                    runCatching {
+                        val coord = chain.thisObject ?: return@runCatching
+                        val isNew = registerMentionCoordinator(coord)
+                        val ed = extractEditTextFromCoordinator(coord, bridge)
+                        if (ed != null) {
+                            latestMentionEditTextRef = WeakReference(ed)
+                        }
+                        if (isNew) {
+                            xlog(
+                                Log.INFO,
+                                "Captured live MentionCoordinator (${coord.javaClass.name}) editText=${ed != null}",
+                            )
+                        }
+                        if (getValidCachedMentionItems().isEmpty()) {
+                            mainHandler.postDelayed({ warmUpMentionsIfNeeded() }, 450L)
+                        }
+                    }
+                    res
+                }
+
+            mentionsInstalled.set(true)
+            isMentionsHookActive = true
+            xlog(
+                Log.INFO,
+                "Installed native @ mentions hook (${coordClass.name}.${attachMethod.name} / ${selectMethod.name}, data=${mentionDataClass.name}, loadedHook=${loadedCtor != null})",
+            )
+        }.onFailure { t ->
+            xlog(Log.WARN, "Native @ mentions hook unavailable: ${t.message}", t)
+        }
+    }
+
+    private fun extractEditTextFromCoordinator(coord: Any, bridge: MentionNativeBridge): EditText? {
+        val ctrl = runCatching { bridge.controllerField.get(coord) }.getOrNull()
+        if (ctrl != null) {
+            findEditTextFieldValue(ctrl)?.let { return it }
+            val watcher = findMentionWatcher(ctrl)
+            if (watcher != null) {
+                findEditTextFieldValue(watcher)?.let { return it }
+                // Check 1-hop wrapper (e.g., Lcafg; wrapping RobinTextInputEditText)
+                for (f in watcher.javaClass.declaredFields) {
+                    if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
+                    val inner = runCatching { f.apply { isAccessible = true }.get(watcher) }.getOrNull() ?: continue
+                    findEditTextFieldValue(inner)?.let { return it }
+                }
+            }
+        }
+        for (f in coord.javaClass.declaredFields) {
+            if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
+            val inner = runCatching { f.apply { isAccessible = true }.get(coord) }.getOrNull() ?: continue
+            if (inner is EditText) return inner
+            findEditTextFieldValue(inner)?.let { return it }
+        }
+        return null
+    }
+
+    private fun findEditTextFieldValue(obj: Any): EditText? {
+        var cur: Class<*>? = obj.javaClass
+        while (cur != null && cur != Any::class.java) {
+            for (f in cur.declaredFields) {
+                if (Modifier.isStatic(f.modifiers)) continue
+                if (EditText::class.java.isAssignableFrom(f.type)) {
+                    val v = runCatching { f.apply { isAccessible = true }.get(obj) as? EditText }.getOrNull()
+                    if (v != null) return v
+                }
+            }
+            cur = cur.superclass
+        }
+        return null
+    }
+
+    private fun findMentionWatcher(ctrl: Any): Any? {
+        if (ctrl is TextWatcher) return ctrl
+        for (f in ctrl.javaClass.declaredFields) {
+            if (Modifier.isStatic(f.modifiers)) continue
+            if (TextWatcher::class.java.isAssignableFrom(f.type)) {
+                val v = runCatching { f.apply { isAccessible = true }.get(ctrl) }.getOrNull()
+                if (v != null) return v
+            }
+        }
+        return null
+    }
+
+    private fun findLoadedStateInFlow(flowObj: Any, loadedClass: Class<*>): Any? {
+        if (loadedClass.isInstance(flowObj)) return flowObj
+        var cur: Class<*>? = flowObj.javaClass
+        while (cur != null && cur != Any::class.java) {
+            val candidates = cur.declaredMethods.filter { m ->
+                !Modifier.isStatic(m.modifiers) &&
+                    m.parameterCount == 0 &&
+                    m.returnType == Any::class.java &&
+                    m.name != "toString" &&
+                    m.name != "clone"
+            }.sortedBy { m ->
+                when (m.name) {
+                    "getValue", "b" -> 0
+                    else -> 1
+                }
+            }
+            for (m in candidates) {
+                val v = runCatching { m.apply { isAccessible = true }.invoke(flowObj) }.getOrNull()
+                if (v != null && loadedClass.isInstance(v)) return v
+            }
+            cur = cur.superclass
+        }
+        return null
+    }
+
+    private fun registerMentionCoordinator(coord: Any): Boolean {
+        val isNew = latestMentionCoordinatorRef?.get() !== coord
+        latestMentionCoordinatorRef = WeakReference(coord)
+        synchronized(mentionCoordinatorRefs) {
+            val it = mentionCoordinatorRefs.iterator()
+            while (it.hasNext()) {
+                val existing = it.next().get()
+                if (existing == null || existing === coord) it.remove()
+            }
+            mentionCoordinatorRefs.add(WeakReference(coord))
+        }
+        return isNew
+    }
+
+    private fun resolveLiveMentionCoordinator(
+        bridge: MentionNativeBridge,
+        preferredEditText: EditText?,
+    ): Pair<Any, Any>? {
+        val candidates = ArrayList<Any>()
+        synchronized(mentionCoordinatorRefs) {
+            val it = mentionCoordinatorRefs.iterator()
+            while (it.hasNext()) {
+                val c = it.next().get()
+                if (c == null) it.remove() else candidates.add(c)
+            }
+        }
+        latestMentionCoordinatorRef?.get()?.let { latest ->
+            if (candidates.none { it === latest }) candidates.add(latest)
+        }
+        var bestAttached: Pair<Any, Any>? = null
+        var bestFallback: Pair<Any, Any>? = null
+        for (i in candidates.lastIndex downTo 0) {
+            val coord = candidates[i]
+            val ctrl = runCatching { bridge.controllerField.get(coord) }.getOrNull() ?: continue
+            val ed = extractEditTextFromCoordinator(coord, bridge)
+            if (preferredEditText != null && ed === preferredEditText) return coord to ctrl
+            if (bestAttached == null && ed != null && ed.isAttachedToWindow) bestAttached = coord to ctrl
+            if (bestFallback == null) bestFallback = coord to ctrl
+        }
+        return bestAttached ?: bestFallback
+    }
+
+    private fun extractMentionItemsFromRawData(rawData: Any, bridge: MentionNativeBridge): List<Any> {
+        val lists = bridge.rawMentionsListFields.mapNotNull { lf ->
+            runCatching { lf.get(rawData) as? List<*> }.getOrNull()
+        }
+        val matchingList = lists.firstOrNull { list ->
+            list.any { it != null && bridge.mentionDataClass.isInstance(it) }
+        } ?: lists.firstOrNull() ?: return emptyList()
+        return matchingList.filterNotNull().filter { bridge.mentionDataClass.isInstance(it) }
+    }
+
+    private fun updateCachedMentionItems(items: List<Any>, source: String) {
+        if (items.isEmpty()) return
+        val prevCount = cachedMentionItems.size
+        cachedMentionItems = items.toList()
+        cachedMentionItemsAtMs = System.currentTimeMillis()
+        cachedMentionAccount = footerAccountName
+        if (prevCount != items.size) {
+            xlog(Log.INFO, "Cached ${items.size} native @ mentions via $source")
+        }
+    }
+
+    private fun getValidCachedMentionItems(maxAgeMs: Long = 300_000L): List<Any> {
+        val acct = footerAccountName
+        if (acct.isNotEmpty() && cachedMentionAccount.isNotEmpty() && acct != cachedMentionAccount) {
+            cachedMentionItems = emptyList()
+            cachedMentionItemsAtMs = 0L
+            return emptyList()
+        }
+        val items = cachedMentionItems
+        if (items.isEmpty()) return emptyList()
+        val age = System.currentTimeMillis() - cachedMentionItemsAtMs
+        return if (age in 0L..maxAgeMs) items else emptyList()
+    }
+
+    private fun readStateFlowValue(flowObj: Any): Any? {
+        var cur: Class<*>? = flowObj.javaClass
+        while (cur != null && cur != Any::class.java) {
+            val candidates = cur.declaredMethods.filter { m ->
+                !Modifier.isStatic(m.modifiers) && m.parameterCount == 0 && m.returnType == Any::class.java &&
+                    m.name != "toString" && m.name != "clone"
+            }.sortedBy { if (it.name == "getValue" || it.name == "b") 0 else 1 }
+            for (m in candidates) {
+                val v = runCatching { m.apply { isAccessible = true }.invoke(flowObj) }
+                if (v.isSuccess) return v.getOrNull()
+            }
+            cur = cur.superclass
+        }
+        return null
+    }
+
+    private fun setMutableStateFlowValue(flowObj: Any, newValue: Any?): Boolean {
+        var cur: Class<*>? = flowObj.javaClass
+        while (cur != null && cur != Any::class.java) {
+            val setter = cur.declaredMethods.filter { m ->
+                !Modifier.isStatic(m.modifiers) && m.parameterCount == 1 &&
+                    m.parameterTypes[0] == Any::class.java && m.returnType == Void.TYPE
+            }.sortedBy { if (it.name == "setValue" || it.name == "g") 0 else 1 }.firstOrNull()
+            if (setter != null) {
+                return runCatching {
+                    setter.apply { isAccessible = true }.invoke(flowObj, newValue)
+                    true
+                }.getOrDefault(false)
+            }
+            cur = cur.superclass
+        }
+        return false
+    }
+
+    /** Wakes cafz.c (WhileSubscribed(5000,0)) via cafl's Boolean StateFlow without opening '@' popup. */
+    private const val WARMUP_MENTION_SENTINEL = "gxu-mention-warmup"
+
+    private fun hasMutableStateFlowSetter(flowObj: Any): Boolean {
+        var cur: Class<out Any>? = flowObj.javaClass
+        while (cur != null && cur != Any::class.java) {
+            val hasSetter = cur.declaredMethods.any { m ->
+                !Modifier.isStatic(m.modifiers) && m.parameterCount == 1 &&
+                    m.parameterTypes[0] == Any::class.java && m.returnType == Void.TYPE
+            }
+            if (hasSetter) return true
+            cur = cur.superclass
+        }
+        return false
+    }
+
+    private fun findViewModelMentionFlows(vm: Any, bridge: MentionNativeBridge): Pair<Any, Any>? {
+        var triggerFlow: Any? = null
+        var queryFlow: Any? = null
+        for (f in vm.javaClass.declaredFields) {
+            if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
+            val t = f.type
+            if (t == String::class.java || t == List::class.java || t == Set::class.java) continue
+            val fv = runCatching { f.apply { isAccessible = true }.get(vm) }.getOrNull() ?: continue
+            if (!hasMutableStateFlowSetter(fv)) continue
+            val curVal = readStateFlowValue(fv)
+            when {
+                queryFlow == null && curVal is String -> queryFlow = fv
+                triggerFlow == null && (curVal == null || bridge.tagSymbolClass.isInstance(curVal)) -> triggerFlow = fv
+            }
+        }
+        val trig = triggerFlow ?: return null
+        val qry = queryFlow ?: return null
+        return trig to qry
+    }
+
+    private fun activateViewModelMentionsFlow(vm: Any, bridge: MentionNativeBridge): Boolean {
+        val (triggerFlow, queryFlow) = findViewModelMentionFlows(vm, bridge) ?: return false
+        val curTrigger = readStateFlowValue(triggerFlow)
+        val curQuery = readStateFlowValue(queryFlow) as? String ?: ""
+        if (curTrigger != null && curQuery != WARMUP_MENTION_SENTINEL) return false
+        if (!setMutableStateFlowValue(queryFlow, WARMUP_MENTION_SENTINEL)) return false
+        if (curTrigger != null) setMutableStateFlowValue(triggerFlow, null)
+        return setMutableStateFlowValue(triggerFlow, bridge.tagSymbolAt)
+    }
+
+    private fun resetViewModelMentionsFlow(vm: Any, bridge: MentionNativeBridge) {
+        val (triggerFlow, queryFlow) = findViewModelMentionFlows(vm, bridge) ?: return
+        val curQuery = readStateFlowValue(queryFlow) as? String
+        if (curQuery == WARMUP_MENTION_SENTINEL) {
+            setMutableStateFlowValue(triggerFlow, null)
+            setMutableStateFlowValue(queryFlow, "")
+        }
+    }
+
+    private fun activateControllerMentionsFlow(ctrl: Any?): Boolean {
+        if (ctrl == null) return false
+        var cur: Class<*>? = ctrl.javaClass
+        while (cur != null && cur != Any::class.java) {
+            for (f in cur.declaredFields) {
+                if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
+                val t = f.type
+                if (t == String::class.java || t == List::class.java || t == Set::class.java) continue
+                val fv = runCatching { f.apply { isAccessible = true }.get(ctrl) }.getOrNull() ?: continue
+                val v = readStateFlowValue(fv)
+                if (v is Boolean) {
+                    if (v) setMutableStateFlowValue(fv, java.lang.Boolean.FALSE)
+                    if (setMutableStateFlowValue(fv, java.lang.Boolean.TRUE)) return true
+                }
+            }
+            cur = cur.superclass
+        }
+        return false
+    }
+
+    private fun readLoadedMentionItems(coord: Any, ctrl: Any?, vm: Any, bridge: MentionNativeBridge): List<Any>? {
+        val cacheObj = bridge.vmCacheField?.let { runCatching { it.get(vm) }.getOrNull() }
+        for (holder in listOfNotNull(ctrl, vm, cacheObj)) {
+            for (f in holder.javaClass.declaredFields) {
+                if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
+                val t = f.type
+                if (t == String::class.java || t == List::class.java || t == Set::class.java) continue
+                if (holder !== cacheObj && t == bridge.mentionsCacheClass) continue
+                val fv = runCatching { f.apply { isAccessible = true }.get(holder) }.getOrNull() ?: continue
+                val stateVal = findLoadedStateInFlow(fv, bridge.mentionsLoadedClass) ?: continue
+                val rawData = runCatching { bridge.loadedRawDataField.get(stateVal) }.getOrNull() ?: continue
+                val items = extractMentionItemsFromRawData(rawData, bridge)
+                if (items.isNotEmpty()) {
+                    updateCachedMentionItems(items, source = "${holder.javaClass.simpleName}.${f.name}")
+                }
+                return items
+            }
+        }
+        return null
+    }
+
+    private fun describeMentionFlowStates(ctrl: Any?, vm: Any, bridge: MentionNativeBridge): String {
+        val parts = ArrayList<String>()
+        val cacheObj = bridge.vmCacheField?.let { runCatching { it.get(vm) }.getOrNull() }
+        for ((label, holder) in listOf("ctrl" to ctrl, "vm" to vm, "cache" to cacheObj)) {
+            if (holder == null) { parts.add("$label=null"); continue }
+            val descs = ArrayList<String>()
+            for (f in holder.javaClass.declaredFields) {
+                if (Modifier.isStatic(f.modifiers) || f.type.isPrimitive) continue
+                val fv = runCatching { f.apply { isAccessible = true }.get(holder) }.getOrNull() ?: continue
+                val flowVal = readStateFlowValue(fv) ?: continue
+                val s = when (flowVal) {
+                    is Collection<*> -> "${flowVal.javaClass.simpleName}(${flowVal.size})"
+                    is Boolean -> flowVal.toString()
+                    is String -> "str(${flowVal.length})"
+                    else -> flowVal.javaClass.simpleName
+                }
+                descs.add("${f.name}=$s")
+            }
+            parts.add("$label(${holder.javaClass.simpleName})[${descs.joinToString(",")}]")
+        }
+        parts.add("cached=${cachedMentionItems.size}")
+        return parts.joinToString(" | ")
+    }
+
+    private fun extractMentionAttachmentType(mentionObj: Any, bridge: MentionNativeBridge): Any? {
+        var fallbackNone: Any? = null
+        for (f in bridge.mentionDataObjFields) {
+            val inner = runCatching { f.get(mentionObj) }.getOrNull() ?: continue
+            if (bridge.attachmentTypeClass.isInstance(inner)) {
+                if (!inner.javaClass.name.endsWith("\$None")) return inner
+                fallbackNone = inner
+                continue
+            }
+            var cur: Class<*>? = inner.javaClass
+            while (cur != null && cur != Any::class.java) {
+                for (sub in cur.declaredFields) {
+                    if (Modifier.isStatic(sub.modifiers)) continue
+                    if (!bridge.attachmentTypeClass.isAssignableFrom(sub.type)) continue
+                    val v = runCatching { sub.apply { isAccessible = true }.get(inner) }.getOrNull() ?: continue
+                    if (bridge.attachmentTypeClass.isInstance(v)) {
+                        if (!v.javaClass.name.endsWith("\$None")) return v
+                        if (fallbackNone == null) fallbackNone = v
+                    }
+                }
+                cur = cur.superclass
+            }
+        }
+        return fallbackNone
+    }
+
+    private fun extractMentionMatchNames(mentionObj: Any, bridge: MentionNativeBridge): List<String> {
+        val out = ArrayList<String>(6)
+        for (f in bridge.mentionDataStrFields) {
+            val s = runCatching { f.get(mentionObj) as? String }.getOrNull()?.trim()
+            if (!s.isNullOrEmpty()) out.add(s)
+        }
+        for (lf in bridge.mentionDataListFields) {
+            val list = runCatching { lf.get(mentionObj) as? List<*> }.getOrNull() ?: continue
+            for (item in list) { if (item is String && item.isNotBlank()) out.add(item.trim()) }
+        }
+        return out
+    }
+
+    private fun findMatchingMentionItem(
+        available: List<Any>,
+        targetToolName: String,
+        bridge: MentionNativeBridge,
+    ): Pair<Any, Any>? {
+        val targetNorm = CompanionSettings.normalizeMentionName(targetToolName)
+        if (targetNorm.isEmpty()) return null
+        var partialHit: Pair<Any, Any>? = null
+        for (item in available) {
+            val attachType = extractMentionAttachmentType(item, bridge) ?: continue
+            val names = extractMentionMatchNames(item, bridge)
+            // Prefer displayName (index 1) & pattern (index 2), then aliases & id
+            for (raw in names) {
+                val norm = CompanionSettings.normalizeMentionName(raw)
+                if (norm == targetNorm) {
+                    return item to attachType
+                }
+                if (partialHit == null && (norm.startsWith("$targetNorm ") || norm.contains(targetNorm))) {
+                    partialHit = item to attachType
+                }
+            }
+        }
+        return partialHit
+    }
+
+    fun warmUpMentionsIfNeeded(forceRefresh: Boolean = false): Boolean {
+        val bridge = mentionBridge ?: return false
+        val (coord, ctrl) = resolveLiveMentionCoordinator(bridge, latestMentionEditTextRef?.get()) ?: return false
+        val vm = runCatching { bridge.getVmMethod.invoke(coord) }.getOrNull() ?: return false
+        if (!forceRefresh) {
+            val live = readLoadedMentionItems(coord, ctrl, vm, bridge)
+            if (live != null && live.isNotEmpty()) return true
+            if (getValidCachedMentionItems().isNotEmpty()) return true
+        }
+        val cacheObj = bridge.vmCacheField?.let { runCatching { it.get(vm) }.getOrNull() }
+        val refreshed = if (cacheObj != null && bridge.cacheRefreshMethod != null) {
+            runCatching { bridge.cacheRefreshMethod.invoke(cacheObj); true }.getOrDefault(false)
+        } else false
+        val subscribed = activateControllerMentionsFlow(ctrl)
+        val vmActivated = activateViewModelMentionsFlow(vm, bridge)
+        if (vmActivated) {
+            var checks = 0
+            fun pollWarmupCleanup() {
+                val loaded = readLoadedMentionItems(coord, ctrl, vm, bridge)
+                if ((loaded != null && loaded.isNotEmpty()) || getValidCachedMentionItems().isNotEmpty() || ++checks >= 25) {
+                    resetViewModelMentionsFlow(vm, bridge)
+                    return
+                }
+                mainHandler.postDelayed(::pollWarmupCleanup, 100L)
+            }
+            mainHandler.postDelayed(::pollWarmupCleanup, 120L)
+        }
+        if (refreshed || subscribed || vmActivated) {
+            xlog(Log.INFO, "Triggered native mentions warm-up (cacheRefresh=$refreshed, ctrlFlow=$subscribed, vmFlow=$vmActivated)")
+        }
+        return refreshed || subscribed || vmActivated
+    }
+
+    fun getAttachedMentionNames(fallbackEditText: EditText? = null): Set<String> {
+        val bridge = mentionBridge ?: return emptySet()
+        val out = LinkedHashSet<String>()
+        val coord = latestMentionCoordinatorRef?.get()
+        val ctrl = coord?.let { runCatching { bridge.controllerField.get(it) }.getOrNull() }
+        if (ctrl != null) {
+            val mentions = runCatching { bridge.controllerGetMentionsMethod.invoke(ctrl) as? List<*> }.getOrNull()
+            mentions?.filterNotNull()?.forEach { tm ->
+                for (sf in bridge.taggedMentionStrFields) {
+                    val s = runCatching { sf.get(tm) as? String }.getOrNull()
+                    val norm = CompanionSettings.normalizeMentionName(s)
+                    if (norm.isNotEmpty()) out.add(norm)
+                }
+            }
+        }
+        val ed = latestMentionEditTextRef?.get() ?: fallbackEditText
+        val editable = ed?.text
+        if (editable != null && editable.isNotEmpty()) {
+            val spans = runCatching {
+                editable.getSpans(0, editable.length, bridge.taggedMentionClass)
+            }.getOrNull()
+            spans?.filterNotNull()?.forEach { tm ->
+                for (sf in bridge.taggedMentionStrFields) {
+                    val s = runCatching { sf.get(tm) as? String }.getOrNull()
+                    val norm = CompanionSettings.normalizeMentionName(s)
+                    if (norm.isNotEmpty()) out.add(norm)
+                }
+            }
+        }
+        return out
+    }
+
+    fun insertQuickMentions(
+        toolNames: List<String>,
+        fallbackEditText: EditText? = null,
+        onComplete: (NativeMentionInsertResult) -> Unit,
+    ) {
+        val requested = toolNames.map { it.trim().trimStart('@').trim() }.filter { it.isNotEmpty() }
+        if (requested.isEmpty()) {
+            onComplete(NativeMentionInsertResult(emptyList(), emptyList(), emptyList(), 0))
+            return
+        }
+        val bridge = mentionBridge
+        if (bridge == null) {
+            onComplete(NativeMentionInsertResult(emptyList(), emptyList(), requested, 0, error = "hook_inactive"))
+            return
+        }
+        val resolved = resolveLiveMentionCoordinator(bridge, fallbackEditText)
+        if (resolved == null) {
+            val hasCoord = latestMentionCoordinatorRef?.get() != null ||
+                synchronized(mentionCoordinatorRefs) { mentionCoordinatorRefs.any { it.get() != null } }
+            onComplete(
+                NativeMentionInsertResult(
+                    emptyList(), emptyList(), requested, 0,
+                    error = if (hasCoord) "controller_detached" else "coordinator_not_bound",
+                ),
+            )
+            return
+        }
+        val (coord, ctrl) = resolved
+        val vm = runCatching { bridge.getVmMethod.invoke(coord) }.getOrNull()
+        if (vm == null) {
+            onComplete(NativeMentionInsertResult(emptyList(), emptyList(), requested, 0, error = "vm_unavailable"))
+            return
+        }
+        val editText = extractEditTextFromCoordinator(coord, bridge) ?: latestMentionEditTextRef?.get() ?: fallbackEditText
+        if (editText == null) {
+            onComplete(NativeMentionInsertResult(emptyList(), emptyList(), requested, 0, error = "edit_text_missing"))
+            return
+        }
+        latestMentionEditTextRef = WeakReference(editText)
+
+        val watcher = findMentionWatcher(ctrl)
+        if (watcher == null) {
+            onComplete(NativeMentionInsertResult(emptyList(), emptyList(), requested, 0, error = "watcher_missing"))
+            return
+        }
+        val triggerPosField = watcher.javaClass.declaredFields.firstOrNull {
+            !Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType
+        }?.apply { isAccessible = true }
+        val tagSymbolField = watcher.javaClass.declaredFields.firstOrNull {
+            !Modifier.isStatic(it.modifiers) && it.type == bridge.tagSymbolClass
+        }?.apply { isAccessible = true }
+        if (triggerPosField == null || tagSymbolField == null) {
+            onComplete(NativeMentionInsertResult(emptyList(), emptyList(), requested, 0, error = "watcher_fields_missing"))
+            return
+        }
+
+        fun executeWithAvailable(available: List<Any>) {
+            val attached = getAttachedMentionNames(editText).toMutableSet()
+            val inserted = ArrayList<String>()
+            val skipped = ArrayList<String>()
+            val missing = ArrayList<String>()
+
+            for (toolName in requested) {
+                val norm = CompanionSettings.normalizeMentionName(toolName)
+                if (norm in attached) {
+                    skipped.add(toolName)
+                    continue
+                }
+                val hit = findMatchingMentionItem(available, toolName, bridge)
+                if (hit == null) {
+                    missing.add(toolName)
+                    continue
+                }
+                val (mentionItem, attachmentType) = hit
+                val editable = editText.text
+                if (editable == null) {
+                    missing.add(toolName)
+                    continue
+                }
+                val safeSlot = computeLeadingMentionSlot(editable, bridge.taggedMentionClass).coerceIn(0, editable.length)
+                val spansBefore = runCatching {
+                    editable.getSpans(0, editable.length, bridge.taggedMentionClass).size
+                }.getOrDefault(0)
+                val ok = runCatching {
+                    editText.setSelection(safeSlot)
+                    if (editText.selectionStart != safeSlot || editText.selectionEnd != safeSlot) {
+                        Selection.setSelection(editable, safeSlot)
+                    }
+                    triggerPosField.setInt(watcher, safeSlot)
+                    tagSymbolField.set(watcher, bridge.tagSymbolAt)
+                    bridge.selectMethod.invoke(coord, mentionItem, attachmentType)
+                    val spansAfter = editable.getSpans(0, editable.length, bridge.taggedMentionClass).size
+                    spansAfter > spansBefore || norm in getAttachedMentionNames(editText)
+                }.onFailure { t ->
+                    xlog(Log.WARN, "Native mention select failed for '$toolName': ${t.message}", t)
+                }.getOrDefault(false)
+                if (ok) {
+                    inserted.add(toolName)
+                    attached.add(norm)
+                } else {
+                    xlog(Log.WARN, "Native mention select did not attach '$toolName' (slot=$safeSlot sel=${editText.selectionStart}..${editText.selectionEnd})")
+                    missing.add(toolName)
+                }
+            }
+
+            // Move caret cleanly to the end of the prompt
+            runCatching {
+                val len = editText.text?.length ?: 0
+                editText.setSelection(len)
+            }
+            xlog(
+                Log.INFO,
+                "Native QuickMention complete: inserted=$inserted skipped=$skipped missing=$missing available=${available.size}",
+            )
+            onComplete(NativeMentionInsertResult(inserted, skipped, missing, available.size))
+        }
+
+        val immediate = readLoadedMentionItems(coord, ctrl, vm, bridge)
+        if (immediate != null && immediate.isNotEmpty()) {
+            executeWithAvailable(immediate)
+            return
+        }
+
+        val cached = getValidCachedMentionItems()
+        if (cached.isNotEmpty()) {
+            val curAttached = getAttachedMentionNames(editText)
+            val allInCache = requested.all { req ->
+                val norm = CompanionSettings.normalizeMentionName(req)
+                norm in curAttached || findMatchingMentionItem(cached, req, bridge) != null
+            }
+            if (allInCache) {
+                executeWithAvailable(cached)
+                return
+            }
+        }
+
+        val cacheObj = bridge.vmCacheField?.let { runCatching { it.get(vm) }.getOrNull() }
+        val refreshed = if (cacheObj != null && bridge.cacheRefreshMethod != null) {
+            runCatching { bridge.cacheRefreshMethod.invoke(cacheObj); true }.getOrDefault(false)
+        } else false
+        val subscribed = activateControllerMentionsFlow(ctrl)
+        val vmActivated = activateViewModelMentionsFlow(vm, bridge)
+        xlog(Log.INFO, "QuickMention cold wake-up: cacheRefreshed=$refreshed ctrlFlow=$subscribed vmFlow=$vmActivated cached=${cached.size}")
+
+        var attempts = 0
+        val maxAttempts = 35
+        fun pollLoaded() {
+            val loaded = readLoadedMentionItems(coord, ctrl, vm, bridge)
+            if (loaded != null && loaded.isNotEmpty()) {
+                if (vmActivated) resetViewModelMentionsFlow(vm, bridge)
+                executeWithAvailable(loaded)
+                return
+            }
+            val freshCached = getValidCachedMentionItems()
+            if (freshCached.isNotEmpty() && freshCached !== cached) {
+                if (vmActivated) resetViewModelMentionsFlow(vm, bridge)
+                executeWithAvailable(freshCached)
+                return
+            }
+            attempts++
+            if (attempts == 12) {
+                if (subscribed) activateControllerMentionsFlow(ctrl)
+                if (vmActivated) activateViewModelMentionsFlow(vm, bridge)
+            }
+            if (attempts >= maxAttempts) {
+                if (vmActivated) resetViewModelMentionsFlow(vm, bridge)
+                val finalItems = loaded?.takeIf { it.isNotEmpty() } ?: getValidCachedMentionItems()
+                if (finalItems.isEmpty()) {
+                    xlog(Log.WARN, "QuickMention load timed out (${attempts}x90ms): ${describeMentionFlowStates(ctrl, vm, bridge)}")
+                }
+                executeWithAvailable(finalItems)
+                return
+            }
+            mainHandler.postDelayed(::pollLoaded, 90L)
+        }
+        mainHandler.postDelayed(::pollLoaded, 70L)
+    }
+
+    private fun computeLeadingMentionSlot(editable: android.text.Editable, taggedMentionClass: Class<*>): Int {
+        if (editable.isEmpty()) return 0
+        val spans = runCatching { editable.getSpans(0, editable.length, taggedMentionClass) }.getOrNull()
+            .orEmpty()
+            .mapNotNull { sp ->
+                val s = editable.getSpanStart(sp)
+                val e = editable.getSpanEnd(sp)
+                if (s >= 0 && e > s) s to e else null
+            }
+            .sortedBy { it.first }
+        var cursor = 0
+        for ((s, e) in spans) {
+            var ws = cursor
+            while (ws < s && editable[ws].isWhitespace()) ws++
+            if (ws == s) {
+                cursor = e
+            } else {
+                break
+            }
+        }
+        if (cursor <= 0) return 0
+        return if (cursor < editable.length && editable[cursor].isWhitespace()) {
+            cursor + 1
+        } else {
+            editable.insert(cursor, " ")
+            cursor + 1
         }
     }
 }
