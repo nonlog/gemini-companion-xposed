@@ -6,7 +6,6 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
@@ -19,7 +18,6 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -43,8 +41,12 @@ class QuotaCardOverlay(
     private var lockedRelTop: Int = -1
     private var lockedDrawerWidth: Int = -1
     private var lockedDrawerHeight: Int = -1
+    private var lockedBadgeSize: Int = -1
 
     private class DualRingQuotaView(context: Context) : View(context) {
+        private val innerFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
         private val outerTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
@@ -61,12 +63,17 @@ class QuotaCardOverlay(
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
         }
+        private val centerTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create("google-sans-medium", Typeface.NORMAL)
+        }
         private val outerOval = RectF()
         private val innerOval = RectF()
 
         private var outerSweep: Float = 0f
         private var innerSweep: Float = 0f
         private var hasData: Boolean = false
+        private var centerLabel: String = "--"
 
         private fun dpF(v: Float): Float = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics
@@ -77,27 +84,28 @@ class QuotaCardOverlay(
             innerPct: Int?,
             outerColor: Int,
             innerColor: Int,
-            trackColor: Int,
+            outerTrackColor: Int,
+            innerTrackColor: Int,
+            innerFillColor: Int,
+            centerTextColor: Int,
         ) {
-            val stroke = dpF(2.7f)
-            outerTrackPaint.strokeWidth = stroke
-            innerTrackPaint.strokeWidth = stroke
-            outerArcPaint.strokeWidth = stroke
-            innerArcPaint.strokeWidth = stroke
-            outerTrackPaint.color = trackColor
-            innerTrackPaint.color = trackColor
+            innerFillPaint.color = innerFillColor
+            outerTrackPaint.color = outerTrackColor
+            innerTrackPaint.color = innerTrackColor
             outerArcPaint.color = outerColor
             innerArcPaint.color = innerColor
+            centerTextPaint.color = centerTextColor
             hasData = outerPct != null || innerPct != null
+            centerLabel = outerPct?.let { "${it}%" } ?: "--"
             outerSweep = when {
                 outerPct == null || outerPct <= 0 -> 0f
                 outerPct >= 100 -> 360f
-                else -> (360f * (outerPct / 100f)).coerceIn(10f, 360f)
+                else -> (360f * (outerPct / 100f)).coerceIn(8f, 360f)
             }
             innerSweep = when {
                 innerPct == null || innerPct <= 0 -> 0f
                 innerPct >= 100 -> 360f
-                else -> (360f * (innerPct / 100f)).coerceIn(14f, 360f)
+                else -> (360f * (innerPct / 100f)).coerceIn(10f, 360f)
             }
             invalidate()
         }
@@ -106,11 +114,25 @@ class QuotaCardOverlay(
             super.onDraw(canvas)
             val cx = width / 2f
             val cy = height / 2f
-            val outerR = dpF(10.5f)
-            val innerR = dpF(5.8f)
+            val half = minOf(width, height) / 2f
+            if (half <= 0f) return
+            val outerStroke = dpF(3.2f)
+            val innerStroke = dpF(2.5f)
+            val ringGap = dpF(2.4f)
+            outerTrackPaint.strokeWidth = outerStroke
+            outerArcPaint.strokeWidth = outerStroke
+            innerTrackPaint.strokeWidth = innerStroke
+            innerArcPaint.strokeWidth = innerStroke
 
-            outerTrackPaint.alpha = if (hasData) 255 else 150
-            innerTrackPaint.alpha = if (hasData) 255 else 150
+            val outerR = (half - outerStroke / 2f - 0.5f).coerceAtLeast(dpF(10f))
+            val innerR = (outerR - outerStroke / 2f - ringGap - innerStroke / 2f).coerceAtLeast(dpF(6f))
+
+            if (innerFillPaint.color != Color.TRANSPARENT) {
+                canvas.drawCircle(cx, cy, outerR, innerFillPaint)
+            }
+
+            outerTrackPaint.alpha = if (hasData) 255 else 160
+            innerTrackPaint.alpha = if (hasData) 255 else 160
             canvas.drawCircle(cx, cy, outerR, outerTrackPaint)
             canvas.drawCircle(cx, cy, innerR, innerTrackPaint)
 
@@ -121,6 +143,13 @@ class QuotaCardOverlay(
             if (innerSweep > 0f) {
                 innerOval.set(cx - innerR, cy - innerR, cx + innerR, cy + innerR)
                 canvas.drawArc(innerOval, -90f, innerSweep, false, innerArcPaint)
+            }
+
+            if (centerLabel.isNotEmpty()) {
+                centerTextPaint.textSize = dpF(10.5f)
+                val fm = centerTextPaint.fontMetrics
+                val baseline = cy - (fm.ascent + fm.descent) / 2f
+                canvas.drawText(centerLabel, cx, baseline, centerTextPaint)
             }
         }
     }
@@ -262,8 +291,7 @@ class QuotaCardOverlay(
 
     private fun badgeSizePx(): Int = dp(48f)
 
-    private fun applyTranslation(badge: FrameLayout, targetLeft: Int, targetTop: Int) {
-        val size = badgeSizePx()
+    private fun applyTranslation(badge: FrameLayout, targetLeft: Int, targetTop: Int, size: Int = badgeSizePx()) {
         val lp = badge.layoutParams as? FrameLayout.LayoutParams
         if (lp == null || lp.width != size || lp.height != size || lp.gravity != (Gravity.TOP or Gravity.START) || lp.marginStart != 0 || lp.topMargin != 0) {
             badge.layoutParams = FrameLayout.LayoutParams(size, size, Gravity.TOP or Gravity.START)
@@ -287,7 +315,7 @@ class QuotaCardOverlay(
         if (lockedRelLeft < 0 || lockedRelTop < 0 || lockedDrawerWidth != drawerW || lockedDrawerHeight != drawerH) {
             return false
         }
-        applyTranslation(badge, lockedRelLeft, lockedRelTop)
+        applyTranslation(badge, lockedRelLeft, lockedRelTop, if (lockedBadgeSize > 0) lockedBadgeSize else badgeSizePx())
         return true
     }
 
@@ -326,19 +354,22 @@ class QuotaCardOverlay(
             .maxByOrNull { it.bounds.centerY() }
 
         if (settingsNode != null) {
+            val nodeW = settingsNode.bounds.width()
+            val nodeH = settingsNode.bounds.height()
+            val measuredSize = if (nodeH in dp(40f)..dp(64f) && kotlin.math.abs(nodeW - nodeH) <= dp(4f)) nodeH else size
             val relCx = settingsNode.bounds.centerX() - drawerLeft
             val relCy = settingsNode.bounds.centerY() - drawerTop
-            val halfPill = dp(24f)
+            val halfPill = measuredSize / 2
             val settingsPillRight = maxOf(settingsNode.bounds.right - drawerLeft, relCx + halfPill)
             val settingsPillLeft = minOf(settingsNode.bounds.left - drawerLeft, relCx - halfPill)
             val gap = dp(12f)
             val rightCandidate = settingsPillRight + gap
-            val targetLeft = if (rightCandidate + size <= drawerW - dp(12f)) {
+            val targetLeft = if (rightCandidate + measuredSize <= drawerW - dp(12f)) {
                 rightCandidate
             } else {
-                (settingsPillLeft - gap - size).coerceAtLeast(dp(12f))
+                (settingsPillLeft - gap - measuredSize).coerceAtLeast(dp(12f))
             }
-            val targetTop = (relCy - size / 2).coerceIn(0, (drawerH - size).coerceAtLeast(0))
+            val targetTop = (relCy - measuredSize / 2).coerceIn(0, (drawerH - measuredSize).coerceAtLeast(0))
 
             val isDrawerAtRest = kotlin.math.abs(drawerContainer.translationX) < 1f &&
                 kotlin.math.abs(drawerContainer.scaleX - 1f) < 0.002f
@@ -347,8 +378,9 @@ class QuotaCardOverlay(
                 lockedRelTop = targetTop
                 lockedDrawerWidth = drawerW
                 lockedDrawerHeight = drawerH
+                lockedBadgeSize = measuredSize
             }
-            applyTranslation(badge, targetLeft, targetTop)
+            applyTranslation(badge, targetLeft, targetTop, measuredSize)
             return true
         }
 
@@ -356,20 +388,14 @@ class QuotaCardOverlay(
     }
 
     private fun stylePillBackground(pill: FrameLayout, dark: Boolean) {
-        val fillColor = Color.parseColor(if (dark) "#282A2C" else "#FFFFFF")
-        val strokeColor = Color.parseColor(if (dark) "#1FFFFFFF" else "#14000000")
         val rippleColor = Color.parseColor(if (dark) "#26F2F2F2" else "#181F1F1F")
-        val shape = GradientDrawable().apply {
-            this.shape = GradientDrawable.OVAL
-            setColor(fillColor)
-            setStroke(dp(0.75f).coerceAtLeast(1), strokeColor)
-        }
         val mask = GradientDrawable().apply {
             this.shape = GradientDrawable.OVAL
             setColor(Color.WHITE)
         }
-        pill.background = RippleDrawable(ColorStateList.valueOf(rippleColor), shape, mask)
-        pill.elevation = dpF(3f)
+        pill.background = RippleDrawable(ColorStateList.valueOf(rippleColor), null, mask)
+        pill.elevation = 0f
+        pill.stateListAnimator = null
     }
 
     private fun ensureBadgeView(drawerContainer: ViewGroup): FrameLayout {
@@ -389,12 +415,6 @@ class QuotaCardOverlay(
             isFocusable = false
             isFocusableInTouchMode = false
             contentDescription = "Usage limits"
-            outlineProvider = object : ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: Outline) {
-                    outline.setOval(0, 0, view.width, view.height)
-                }
-            }
-            clipToOutline = true
             setOnClickListener { showQuotaBottomSheet() }
         }
         stylePillBackground(pill, dark)
@@ -418,7 +438,7 @@ class QuotaCardOverlay(
     private fun severityColor(usedPct: Int, dark: Boolean, defaultHex: String): Int {
         return when {
             usedPct >= 85 -> Color.parseColor(if (dark) "#F28B82" else "#D93025")
-            usedPct >= 60 -> Color.parseColor(if (dark) "#FDD663" else "#D97706")
+            usedPct >= 65 -> Color.parseColor(if (dark) "#FDD663" else "#E37400")
             else -> Color.parseColor(defaultHex)
         }
     }
@@ -433,20 +453,26 @@ class QuotaCardOverlay(
             lastRenderedDark = dark
         }
 
-        val trackColor = Color.parseColor(if (dark) "#3C4043" else "#E6EAEF")
+        val outerTrackColor = Color.parseColor(if (dark) "#3DFFFFFF" else "#241F1F1F")
+        val innerTrackColor = Color.parseColor(if (dark) "#26FFFFFF" else "#181F1F1F")
+        val innerFillColor = Color.parseColor(if (dark) "#1C1C1C" else "#FFFFFF")
+        val centerTextColor = Color.parseColor(if (dark) "#E8EAED" else "#1F1F1F")
         val fiveHour = snap?.fiveHour
         val weekly = snap?.weekly
         val outerShown = fiveHour?.let { if (settings.showRemainingMode) it.remainingPct else it.usedPct }
         val innerShown = weekly?.let { if (settings.showRemainingMode) it.remainingPct else it.usedPct }
         val outerColor = severityColor(fiveHour?.usedPct ?: 0, dark, if (dark) "#8AB4F8" else "#1A73E8")
-        val innerColor = severityColor(weekly?.usedPct ?: 0, dark, if (dark) "#C58AF9" else "#8430CE")
+        val innerColor = severityColor(weekly?.usedPct ?: 0, dark, if (dark) "#81C995" else "#188038")
 
         rings.update(
             outerPct = outerShown,
             innerPct = innerShown,
             outerColor = outerColor,
             innerColor = innerColor,
-            trackColor = trackColor,
+            outerTrackColor = outerTrackColor,
+            innerTrackColor = innerTrackColor,
+            innerFillColor = innerFillColor,
+            centerTextColor = centerTextColor,
         )
         pill.contentDescription = if (outerShown != null || innerShown != null) {
             val suffix = if (settings.showRemainingMode) "left" else "used"
@@ -553,7 +579,7 @@ class QuotaCardOverlay(
             }
 
             addMetricCard("5-hour limit", snap?.fiveHour, false, if (p.dark) "#8AB4F8" else "#1A73E8")
-            addMetricCard("Weekly limit", snap?.weekly, true, if (p.dark) "#C58AF9" else "#8430CE")
+            addMetricCard("Weekly limit", snap?.weekly, true, if (p.dark) "#81C995" else "#188038")
 
             val toggleRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL

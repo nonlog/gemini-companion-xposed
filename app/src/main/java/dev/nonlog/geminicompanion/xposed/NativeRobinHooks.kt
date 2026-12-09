@@ -3029,7 +3029,9 @@ object NativeRobinHooks {
                     missing.add(toolName)
                     continue
                 }
-                val safeSlot = computeLeadingMentionSlot(editable, bridge.taggedMentionClass).coerceIn(0, editable.length)
+                val appendedSpace = editable.isNotEmpty() && !editable[editable.length - 1].isWhitespace()
+                if (appendedSpace) editable.append(' ')
+                val safeSlot = editable.length
                 val spansBefore = runCatching {
                     editable.getSpans(0, editable.length, bridge.taggedMentionClass).size
                 }.getOrDefault(0)
@@ -3054,6 +3056,9 @@ object NativeRobinHooks {
                     inserted.add(toolName)
                     attached.add(norm)
                 } else {
+                    if (appendedSpace && editable.isNotEmpty() && editable[editable.length - 1] == ' ') {
+                        editable.delete(editable.length - 1, editable.length)
+                    }
                     xlog(Log.WARN, "Native mention select did not attach '$toolName' (slot=$safeSlot sel=${editText.selectionStart}..${editText.selectionEnd})")
                     missing.add(toolName)
                 }
