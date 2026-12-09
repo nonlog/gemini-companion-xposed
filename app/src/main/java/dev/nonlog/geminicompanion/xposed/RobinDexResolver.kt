@@ -87,6 +87,8 @@ data class RobinHookMap(
     val listItemColorsClass: String = "",
     val listItemComposableClass: String = "",
     val listItemComposableMethod: String = "",
+    val modifierPaddingClass: String = "",
+    val modifierPaddingMethod: String = "",
 ) {
     fun toJsonString(): String = JSONObject().apply {
         put("schemaVersion", schemaVersion)
@@ -154,10 +156,12 @@ data class RobinHookMap(
         put("listItemColorsClass", listItemColorsClass)
         put("listItemComposableClass", listItemComposableClass)
         put("listItemComposableMethod", listItemComposableMethod)
+        put("modifierPaddingClass", modifierPaddingClass)
+        put("modifierPaddingMethod", modifierPaddingMethod)
     }.toString()
 
     companion object {
-        const val SCHEMA_VERSION = 7
+        const val SCHEMA_VERSION = 8
 
         fun fromJsonString(raw: String): RobinHookMap? = runCatching {
             val o = JSONObject(raw)
@@ -221,6 +225,8 @@ data class RobinHookMap(
                 listItemColorsClass = o.optString("listItemColorsClass", ""),
                 listItemComposableClass = o.optString("listItemComposableClass", ""),
                 listItemComposableMethod = o.optString("listItemComposableMethod", ""),
+                modifierPaddingClass = o.optString("modifierPaddingClass", ""),
+                modifierPaddingMethod = o.optString("modifierPaddingMethod", ""),
             )
         }.getOrNull()
     }
@@ -850,6 +856,8 @@ object RobinDexResolver {
             val listItemColorsName = optSingle("listItemColors")
             var listItemComposableClass = ""
             var listItemComposableMethod = ""
+            var modifierPaddingClass = ""
+            var modifierPaddingMethod = ""
             if (listItemColorsName.isNotEmpty()) {
                 runCatching {
                     val bncsCls = Class.forName(listItemColorsName, false, cl)
@@ -859,6 +867,7 @@ object RobinDexResolver {
                             paramCount(11)
                         }
                     }
+                    var matchedBndoMethod: java.lang.reflect.Method? = null
                     for (cand in candidates) {
                         val m = runCatching { cand.getMethodInstance(cl) }.getOrNull() ?: continue
                         if (Modifier.isStatic(m.modifiers) &&
@@ -868,7 +877,42 @@ object RobinDexResolver {
                         ) {
                             listItemComposableClass = cand.className
                             listItemComposableMethod = cand.methodName
+                            matchedBndoMethod = m
                             break
+                        }
+                    }
+                    if (matchedBndoMethod != null) {
+                        val modifierIface = matchedBndoMethod.parameterTypes[1]
+                        val listItemPaddingCls = matchedBndoMethod.parameterTypes[7]
+                        val paddingValuesIface = listItemPaddingCls.declaredFields
+                            .firstOrNull { !Modifier.isStatic(it.modifiers) && !it.type.isPrimitive }
+                            ?.type
+                        if (paddingValuesIface != null) {
+                            val padCandidates = kit.findMethod {
+                                matcher {
+                                    returnType(modifierIface.name)
+                                    paramTypes(modifierIface.name, paddingValuesIface.name)
+                                }
+                            }
+                            for (padCand in padCandidates) {
+                                val padCls = runCatching { Class.forName(padCand.className, false, cl) }.getOrNull()
+                                    ?: continue
+                                val fourFloatPad = padCls.declaredMethods.firstOrNull { pm ->
+                                    Modifier.isStatic(pm.modifiers) &&
+                                        pm.returnType == modifierIface &&
+                                        pm.parameterCount == 5 &&
+                                        pm.parameterTypes[0] == modifierIface &&
+                                        pm.parameterTypes[1] == Float::class.javaPrimitiveType &&
+                                        pm.parameterTypes[2] == Float::class.javaPrimitiveType &&
+                                        pm.parameterTypes[3] == Float::class.javaPrimitiveType &&
+                                        pm.parameterTypes[4] == Float::class.javaPrimitiveType
+                                }
+                                if (fourFloatPad != null) {
+                                    modifierPaddingClass = padCls.name
+                                    modifierPaddingMethod = fourFloatPad.name
+                                    break
+                                }
+                            }
                         }
                     }
                 }.onFailure { e ->
@@ -934,6 +978,8 @@ object RobinDexResolver {
                 listItemColorsClass = listItemColorsName,
                 listItemComposableClass = listItemComposableClass,
                 listItemComposableMethod = listItemComposableMethod,
+                modifierPaddingClass = modifierPaddingClass,
+                modifierPaddingMethod = modifierPaddingMethod,
             )
         }
     }

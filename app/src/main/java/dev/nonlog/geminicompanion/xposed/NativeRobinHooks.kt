@@ -208,9 +208,14 @@ object NativeRobinHooks {
     private var highlightedProjectLabels: Set<String> = emptySet()
 
     private const val PROJECT_CHAT_INDENT = "\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0"
-    private const val COMPOSE_BLUE_PILL_DARK_LONG = 0xFF004A77L shl 32
+    private const val PROJECT_CHAT_MARKER = "\u200B"
+    private const val PROJECT_CHAT_START_PADDING_DP = 24.0f
+    private const val COMPOSE_BLUE_PILL_DARK_LONG = 0xFF0842A0L shl 32
     private const val COMPOSE_BLUE_PILL_LIGHT_LONG = 0xFFD3E3FDL shl 32
     private const val DELETE_BTN_WRAPPED_TAG = 0x47585544
+
+    @Volatile
+    private var projectChatPaddingActive: Boolean = false
 
     @Volatile
     private var latestUsageLimitsProvider: Any? = null
@@ -1205,7 +1210,8 @@ object NativeRobinHooks {
                                         title = chat.title,
                                         matchedGtgl = matched?.gtgl,
                                     )
-                                    val synGtgl = buildGtgl(matched?.gtgl, synId, "$PROJECT_CHAT_INDENT${chat.title}")
+                                    val titlePrefix = if (projectChatPaddingActive) PROJECT_CHAT_MARKER else PROJECT_CHAT_INDENT
+                                    val synGtgl = buildGtgl(matched?.gtgl, synId, "$titlePrefix${chat.title}")
                                     val isChatSelected = matched?.isSelected == true ||
                                         (normCid.isNotEmpty() && normCid == activeConvId)
                                     val isChatRunning = matched?.isRunning == true
@@ -1482,7 +1488,7 @@ object NativeRobinHooks {
                             } else {
                                 rawE
                             }
-                            val cleanTitle = rawTitle.trimStart('\u00A0', ' ').trim()
+                            val cleanTitle = rawTitle.trimStart('\u200B', '\u00A0', ' ').trim()
                             latestSheetRawId = realId
                             latestSheetCleanTitle = cleanTitle
                             if (rawE.startsWith("gxu_item::")) {
@@ -1706,14 +1712,30 @@ object NativeRobinHooks {
                         .onEach { it.isAccessible = true }
                         .getOrNull(4)
 
+                    val modifierIface = bndoMethod.parameterTypes[1]
+                    val modifierCompanion = modifierIface.declaredFields
+                        .firstOrNull { Modifier.isStatic(it.modifiers) && modifierIface.isAssignableFrom(it.type) }
+                        ?.apply { isAccessible = true }
+                        ?.get(null)
+                    val modifierPaddingMethod = if (map.modifierPaddingClass.isNotEmpty() && map.modifierPaddingMethod.isNotEmpty()) {
+                        runCatching {
+                            val padCls = Class.forName(map.modifierPaddingClass, false, cl)
+                            padCls.declaredMethods.firstOrNull { pm ->
+                                Modifier.isStatic(pm.modifiers) &&
+                                    pm.name == map.modifierPaddingMethod &&
+                                    pm.parameterCount == 5 &&
+                                    pm.parameterTypes[0] == modifierIface &&
+                                    pm.parameterTypes[1] == Float::class.javaPrimitiveType
+                            }?.apply { isAccessible = true }
+                        }.getOrNull()
+                    } else {
+                        null
+                    }
+                    projectChatPaddingActive = modifierPaddingMethod != null
+
                     module.hook(bndoMethod)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept { chain ->
-                            val selected = chain.getArg(3) as? java.lang.Boolean
-                            if (selected != java.lang.Boolean.TRUE) {
-                                return@intercept chain.proceed()
-                            }
-                            val bncsArg = chain.getArg(4) ?: return@intercept chain.proceed()
                             val itemData = chain.getArg(0) ?: return@intercept chain.proceed()
                             val titleField = listItemTitleFieldCache.getOrPut(itemData.javaClass) {
                                 itemData.javaClass.declaredFields.first {
@@ -1721,38 +1743,89 @@ object NativeRobinHooks {
                                 }.apply { isAccessible = true }
                             }
                             val title = (runCatching { titleField.get(itemData) as? String }.getOrNull()).orEmpty()
-                            val isOurHighlightedRow = title.startsWith(PROJECT_CHAT_INDENT) ||
-                                highlightedProjectLabels.contains(title)
-                            if (!isOurHighlightedRow) {
+                            val isProjectChatRow = title.startsWith(PROJECT_CHAT_MARKER) ||
+                                title.startsWith(PROJECT_CHAT_INDENT)
+                            val isSelected = (chain.getArg(3) as? java.lang.Boolean) == java.lang.Boolean.TRUE
+                            val isHighlightedProjectFolder = isSelected && highlightedProjectLabels.contains(title)
+                            val shouldIndentPill = isProjectChatRow && modifierPaddingMethod != null
+                            val shouldTintPill = isSelected && (isProjectChatRow || isHighlightedProjectFolder)
+                            if (!shouldIndentPill && !shouldTintPill) {
                                 return@intercept chain.proceed()
                             }
-                            val isDark = ((appContext?.resources?.configuration?.uiMode
-                                ?: android.content.res.Configuration.UI_MODE_NIGHT_YES) and
-                                android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
-                                android.content.res.Configuration.UI_MODE_NIGHT_YES
-                            val pillColorLong = if (isDark) COMPOSE_BLUE_PILL_DARK_LONG else COMPOSE_BLUE_PILL_LIGHT_LONG
-                            val tintedBncs = runCatching {
-                                if (bncsCopySelectedBgMethod != null) {
-                                    bncsCopySelectedBgMethod.invoke(null, bncsArg, pillColorLong, 8175)
-                                } else if (bncsSelectedBgField != null) {
-                                    shallowClone(bncsArg).also { cloned ->
-                                        bncsSelectedBgField.setLong(cloned, pillColorLong)
-                                    }
+
+                            var newModifier = chain.getArg(1)
+                            var newBncs = chain.getArg(4)
+                            var newDefaultMask = (chain.getArg(10) as? Int) ?: 0
+                            var modified = false
+
+                            if (shouldIndentPill) {
+                                val baseModifier = if ((newDefaultMask and 2) != 0 || newModifier == null) {
+                                    modifierCompanion
+                                } else {
+                                    newModifier
+                                }
+                                val padded = if (baseModifier != null) {
+                                    runCatching {
+                                        modifierPaddingMethod!!.invoke(
+                                            null,
+                                            baseModifier,
+                                            PROJECT_CHAT_START_PADDING_DP,
+                                            0.0f,
+                                            0.0f,
+                                            0.0f,
+                                        )
+                                    }.getOrNull()
                                 } else {
                                     null
                                 }
-                            }.getOrNull() ?: return@intercept chain.proceed()
+                                if (padded != null) {
+                                    newModifier = padded
+                                    newDefaultMask = newDefaultMask and 2.inv()
+                                    modified = true
+                                }
+                            }
 
+                            if (shouldTintPill && newBncs != null) {
+                                val isDark = ((appContext?.resources?.configuration?.uiMode
+                                    ?: android.content.res.Configuration.UI_MODE_NIGHT_YES) and
+                                    android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                                    android.content.res.Configuration.UI_MODE_NIGHT_YES
+                                val pillColorLong = if (isDark) COMPOSE_BLUE_PILL_DARK_LONG else COMPOSE_BLUE_PILL_LIGHT_LONG
+                                val tintedBncs = runCatching {
+                                    if (bncsCopySelectedBgMethod != null) {
+                                        bncsCopySelectedBgMethod.invoke(null, newBncs, pillColorLong, 8175)
+                                    } else if (bncsSelectedBgField != null) {
+                                        shallowClone(newBncs).also { cloned ->
+                                            bncsSelectedBgField.setLong(cloned, pillColorLong)
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                }.getOrNull()
+                                if (tintedBncs != null) {
+                                    newBncs = tintedBncs
+                                    newDefaultMask = newDefaultMask and 16.inv()
+                                    modified = true
+                                }
+                            }
+
+                            if (!modified) {
+                                return@intercept chain.proceed()
+                            }
                             val newArgs = Array(11) { idx ->
                                 when (idx) {
-                                    4 -> tintedBncs
-                                    10 -> ((chain.getArg(10) as? Int) ?: 0) and 16.inv()
+                                    1 -> newModifier
+                                    4 -> newBncs
+                                    10 -> newDefaultMask
                                     else -> chain.getArg(idx)
                                 }
                             }
                             chain.proceed(newArgs)
                         }
-                    xlog(Log.INFO, "Installed ${bndoClass.name}.${bndoMethod.name} Google Blue oval pill hook")
+                    xlog(
+                        Log.INFO,
+                        "Installed ${bndoClass.name}.${bndoMethod.name} Google Blue oval pill hook (chatIndent=$projectChatPaddingActive)",
+                    )
                 }.onFailure { t ->
                     xlog(Log.WARN, "Google Blue oval pill hook skipped: ${t.message}")
                 }
@@ -1912,7 +1985,7 @@ object NativeRobinHooks {
                             } else {
                                 rawE
                             }
-                            val cleanTitle = rawTitle.trimStart('\u00A0', ' ').trim()
+                            val cleanTitle = rawTitle.trimStart('\u200B', '\u00A0', ' ').trim()
 
                             val hCtx = appContext
                             val addToProjectTextRes = resolveResId(
@@ -2015,7 +2088,7 @@ object NativeRobinHooks {
                             } else {
                                 rawE
                             }
-                            val cleanTitle = rawTitle.trimStart('\u00A0', ' ').trim()
+                            val cleanTitle = rawTitle.trimStart('\u200B', '\u00A0', ' ').trim()
 
                             if (projectsActive && ckpgArg === ckpgMove) {
                                 val now = System.currentTimeMillis()
@@ -2124,7 +2197,7 @@ object NativeRobinHooks {
                 } else {
                     rawE
                 }
-                val parsedTitle = rawTitle.trimStart('\u00A0', ' ').trim()
+                val parsedTitle = rawTitle.trimStart('\u200B', '\u00A0', ' ').trim()
                 val rawId = parsedId.ifEmpty { latestSheetRawId }
                 val title = parsedTitle.ifEmpty { latestSheetCleanTitle }
                 if (rawId.isEmpty() && title.isEmpty()) return
