@@ -147,6 +147,11 @@ class GeminiOverlayController(
                 projectsOverlay.showMoreNavSheet()
             }
         }
+        NativeRobinHooks.onActiveThreadChanged = { convId, title ->
+            if (!destroyed && !activity.isFinishing) {
+                projectsOverlay.onActiveThreadChanged(convId, title)
+            }
+        }
         NativeRobinHooks.onQuotaCaptured = { snap ->
             if (!destroyed && !activity.isFinishing) {
                 quotaOverlay.onQuotaUpdated(snap)

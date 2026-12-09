@@ -39,6 +39,7 @@ data class RobinHookMap(
     val settingsItemClass: String,
     val quickLinkClickClass: String,
     val sideNavHandlerClass: String,
+    val newChatClickMethod: String = "",
     val longClickLambdaClass: String,
     val kotlinUnitClass: String,
     val mutableStateClass: String,
@@ -101,6 +102,7 @@ data class RobinHookMap(
         put("settingsItemClass", settingsItemClass)
         put("quickLinkClickClass", quickLinkClickClass)
         put("sideNavHandlerClass", sideNavHandlerClass)
+        put("newChatClickMethod", newChatClickMethod)
         put("longClickLambdaClass", longClickLambdaClass)
         put("kotlinUnitClass", kotlinUnitClass)
         put("mutableStateClass", mutableStateClass)
@@ -147,7 +149,7 @@ data class RobinHookMap(
     }.toString()
 
     companion object {
-        const val SCHEMA_VERSION = 4
+        const val SCHEMA_VERSION = 6
 
         fun fromJsonString(raw: String): RobinHookMap? = runCatching {
             val o = JSONObject(raw)
@@ -169,6 +171,7 @@ data class RobinHookMap(
                 settingsItemClass = o.optString("settingsItemClass", ""),
                 quickLinkClickClass = o.optString("quickLinkClickClass", ""),
                 sideNavHandlerClass = o.optString("sideNavHandlerClass", ""),
+                newChatClickMethod = o.optString("newChatClickMethod", ""),
                 longClickLambdaClass = o.optString("longClickLambdaClass", ""),
                 kotlinUnitClass = o.optString("kotlinUnitClass", ""),
                 mutableStateClass = o.optString("mutableStateClass", ""),
@@ -496,6 +499,30 @@ object RobinDexResolver {
                     }
                 }.getOrDefault(false)
             }?.name ?: warnSingle("sideNavHandler")
+            val newChatClickMethod = if (sideNavHandlerName.isNotEmpty()) {
+                runCatching {
+                    kit.findMethod {
+                        matcher {
+                            declaredClass(sideNavHandlerName)
+                            paramCount(0)
+                            returnType("void")
+                            usingStrings("ThreadsIa: new chat click")
+                        }
+                    }.firstOrNull()?.methodName
+                        ?: kit.findMethod {
+                            matcher {
+                                declaredClass(sideNavHandlerName)
+                                paramCount(0)
+                                returnType("void")
+                                addInvoke {
+                                    returnType("com.google.android.apps.search.assistant.surfaces.voice.robin.data.ChatControllerId")
+                                }
+                            }
+                        }.firstOrNull()?.methodName.orEmpty()
+                }.getOrDefault("")
+            } else {
+                ""
+            }
             val longClickLambdaName = warnSingle("longClickLambda")
 
             // Resolve kotlin.Unit strictly: static self-typed singleton field
@@ -823,6 +850,7 @@ object RobinDexResolver {
                 settingsItemClass = settingsItemName,
                 quickLinkClickClass = quickLinkClickName,
                 sideNavHandlerClass = sideNavHandlerName,
+                newChatClickMethod = newChatClickMethod,
                 longClickLambdaClass = longClickLambdaName,
                 kotlinUnitClass = kotlinUnitName,
                 mutableStateClass = mutableStateName,

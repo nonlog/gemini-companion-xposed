@@ -63,6 +63,26 @@ class SidebarProjectsOverlay(
         if (!title.isNullOrBlank()) latestCurrentChatTitle = title.trim()
     }
 
+    fun onActiveThreadChanged(convId: String, title: String) {
+        updateCurrentChatContext(convId, title)
+        maybeAssignPendingNewChat()
+    }
+
+    private fun maybeAssignPendingNewChat() {
+        val targetProjId = pendingNewChatProjectId ?: return
+        if (System.currentTimeMillis() - pendingNewChatAt > 10 * 60_000L) {
+            pendingNewChatProjectId = null
+            return
+        }
+        if (latestCurrentConvId.isNotBlank() && latestCurrentConvId != pendingNewChatFromConvId) {
+            pendingNewChatProjectId = null
+            val updated = CompanionBridge.loadProjects(activity)
+                .assignChat(targetProjId, latestCurrentConvId, latestCurrentChatTitle.ifBlank { "New chat" })
+            CompanionBridge.saveProjects(activity, updated)
+            notifyProjectsMutated(triggerSync = true)
+        }
+    }
+
     fun attachOrUpdate(
         drawerContainer: ViewGroup,
         drawerNodes: List<UiNodeSnapshot>,
@@ -85,18 +105,7 @@ class SidebarProjectsOverlay(
             latestCurrentChatTitle = NativeRobinHooks.activeChatTitle
         }
 
-        val targetProjId = pendingNewChatProjectId
-        if (targetProjId != null) {
-            if (System.currentTimeMillis() - pendingNewChatAt > 10 * 60_000L) {
-                pendingNewChatProjectId = null
-            } else if (latestCurrentConvId.isNotBlank() && latestCurrentConvId != pendingNewChatFromConvId) {
-                pendingNewChatProjectId = null
-                val updated = CompanionBridge.loadProjects(activity)
-                    .assignChat(targetProjId, latestCurrentConvId, latestCurrentChatTitle.ifBlank { "New chat" })
-                CompanionBridge.saveProjects(activity, updated)
-                notifyProjectsMutated(triggerSync = true)
-            }
-        }
+        maybeAssignPendingNewChat()
 
         maybeAutoSyncWebDav(settings)
     }
@@ -424,6 +433,7 @@ class SidebarProjectsOverlay(
         pendingNewChatFromConvId = NativeRobinHooks.activeConvId
         pendingNewChatAt = System.currentTimeMillis()
         val clicked = NativeRobinHooks.triggerNativeNewChat() ||
+            UiNodeInspector.clickSidebarChatByTitle(cachedDrawerContainer, "Chat") ||
             UiNodeInspector.clickSidebarChatByTitle(cachedDrawerContainer, "New chat") ||
             UiNodeInspector.clickSidebarChatByTitle(cachedDrawerContainer, "新对话")
         if (clicked) {

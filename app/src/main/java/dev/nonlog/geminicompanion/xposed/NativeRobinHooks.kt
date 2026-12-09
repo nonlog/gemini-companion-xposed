@@ -213,6 +213,12 @@ object NativeRobinHooks {
     private var lastQuotaRefreshAtMs: Long = 0L
 
     @Volatile
+    private var latestSideNavHandler: Any? = null
+
+    @Volatile
+    private var sideNavNewChatMethod: Method? = null
+
+    @Volatile
     private var latestQuickLinkHandler: Any? = null
 
     @Volatile
@@ -334,6 +340,18 @@ object NativeRobinHooks {
             .onEach { it.isAccessible = true }
 
     fun triggerNativeNewChat(): Boolean {
+        val sideNavHandler = latestSideNavHandler
+        val newChatMethod = sideNavNewChatMethod
+        if (sideNavHandler != null && newChatMethod != null) {
+            val directOk = runCatching {
+                newChatMethod.invoke(sideNavHandler)
+                xlog(Log.INFO, "Triggered native SideNavActionHandler.${newChatMethod.name}() new chat")
+                true
+            }.onFailure { t ->
+                xlog(Log.WARN, "triggerNativeNewChat direct handler failed: ${t.message}")
+            }.getOrDefault(false)
+            if (directOk) return true
+        }
         val handler = latestQuickLinkHandler ?: return false
         val invokeMethod = latestQuickLinkInvoke ?: return false
         val ckuo = latestNewChatCkuo ?: return false
@@ -512,6 +530,9 @@ object NativeRobinHooks {
 
     @Volatile
     var onMoreNavClicked: (() -> Unit)? = null
+
+    @Volatile
+    var onActiveThreadChanged: ((convId: String, title: String) -> Unit)? = null
 
     @Volatile
     var onQuotaCaptured: ((QuotaSnapshot) -> Unit)? = null
@@ -752,6 +773,24 @@ object NativeRobinHooks {
             if (ckvgInvokeRef != null) {
                 latestQuickLinkInvoke = ckvgInvokeRef
             }
+            val ckvgIntField = ckvgClassRef?.instanceFieldsOfType(Int::class.javaPrimitiveType)?.firstOrNull()
+            val ckvgObjFields = ckvgClassRef?.declaredFields
+                ?.filter { !Modifier.isStatic(it.modifiers) && !it.type.isPrimitive }
+                ?.onEach { it.isAccessible = true }
+                .orEmpty()
+            val cktmClass = Class.forName(map.sideNavHandlerClass, false, cl)
+            sideNavNewChatMethod = map.newChatClickMethod.takeIf { it.isNotEmpty() }?.let { mName ->
+                cktmClass.declaredMethods.firstOrNull { m ->
+                    !Modifier.isStatic(m.modifiers) &&
+                        m.name == mName &&
+                        m.parameterCount == 0 &&
+                        m.returnType == Void.TYPE
+                }?.apply { isAccessible = true }
+            }
+            val cktqClass = Class.forName(map.longClickLambdaClass, false, cl)
+            val cktqObjFields = cktqClass.declaredFields
+                .filter { !Modifier.isStatic(it.modifiers) && !it.type.isPrimitive }
+                .onEach { it.isAccessible = true }
 
             val ckuvCtor = ckuvClass.declaredConstructors.first {
                 it.parameterCount == 4 && it.parameterTypes[0] == Boolean::class.javaPrimitiveType
@@ -914,12 +953,50 @@ object NativeRobinHooks {
                     val origCkuy = originalCkuyMap[inCkuy] ?: inCkuy
 
                     runCatching {
-                        if (ckvgClassRef != null) {
-                            for (f in ckvqAllInstanceFields) {
-                                val v = f.get(origCkvq)
-                                if (v != null && ckvgClassRef.isInstance(v)) {
+                        for (f in ckvqAllInstanceFields) {
+                            val v = f.get(origCkvq) ?: continue
+                            if (cktmClass.isInstance(v)) {
+                                latestSideNavHandler = v
+                            }
+                            if (ckvgClassRef != null && ckvgClassRef.isInstance(v)) {
+                                if (latestSideNavHandler == null) {
+                                    for (sf in ckvgObjFields) {
+                                        val sv = sf.get(v)
+                                        if (sv != null && cktmClass.isInstance(sv)) {
+                                            latestSideNavHandler = sv
+                                            break
+                                        }
+                                    }
+                                }
+                                val isQuickLinkCase = ckvgIntField == null ||
+                                    runCatching { ckvgIntField.getInt(v) == 0 }.getOrDefault(false)
+                                if (isQuickLinkCase) {
                                     latestQuickLinkHandler = v
-                                    break
+                                }
+                            }
+                            if (cktqClass.isInstance(v)) {
+                                for (tf in cktqObjFields) {
+                                    val holder = tf.get(v) ?: continue
+                                    if (cktmClass.isInstance(holder)) {
+                                        latestSideNavHandler = holder
+                                    } else if (!holder.javaClass.name.startsWith("java.")) {
+                                        val hFields = instanceFieldsCache.getOrPut(holder.javaClass) {
+                                            holder.javaClass.declaredFields
+                                                .filter { !Modifier.isStatic(it.modifiers) && !it.type.isPrimitive }
+                                                .onEach { it.isAccessible = true }
+                                                .toTypedArray()
+                                        }
+                                        for (hf in hFields) {
+                                            val hv = hf.get(holder) ?: continue
+                                            if (cktmClass.isInstance(hv)) {
+                                                latestSideNavHandler = hv
+                                            } else if (ckvgClassRef != null && ckvgClassRef.isInstance(hv)) {
+                                                val isQl = ckvgIntField == null ||
+                                                    runCatching { ckvgIntField.getInt(hv) == 0 }.getOrDefault(false)
+                                                if (isQl) latestQuickLinkHandler = hv
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -969,8 +1046,12 @@ object NativeRobinHooks {
                                     if (normId.isNotEmpty()) knownThreadsByConvId[normId] = kt
                                     if (title.isNotEmpty()) knownThreadsByTitle[title.lowercase(Locale.US)] = kt
                                     if (selected) {
+                                        val prevId = activeConvId
                                         activeConvId = normId
                                         activeChatTitle = title
+                                        if (normId.isNotEmpty() && normId != prevId) {
+                                            mainHandler.post { onActiveThreadChanged?.invoke(normId, title) }
+                                        }
                                     }
                                 }
                             }
@@ -1195,6 +1276,7 @@ object NativeRobinHooks {
                         .intercept { chain ->
                             val arg = chain.getArg(0)
                             if (arg != null && arg.javaClass == ckuoClass) {
+                                chain.thisObject?.let { latestQuickLinkHandler = it }
                                 val enumVal = ckuoTypeField.get(arg)
                                 val enumName = (enumVal as? Enum<*>)?.name ?: enumVal?.toString()
                                 if (enumName == "NEW_SUPERPROJECT" || enumVal === newProjectEnum) {
@@ -1213,7 +1295,6 @@ object NativeRobinHooks {
             }
 
             // 3. Hook SideNavActionHandler: folder tap, chat tap, and conversation long-press
-            val cktmClass = Class.forName(map.sideNavHandlerClass, false, cl)
             val cktmFolderTap = cktmClass.declaredMethods.first {
                 it.parameterCount == 2 &&
                     it.parameterTypes[0] == gtakClass &&
@@ -1222,6 +1303,7 @@ object NativeRobinHooks {
             module.hook(cktmFolderTap)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
+                    chain.thisObject?.let { latestSideNavHandler = it }
                     val gtak = chain.getArg(0)
                     val id = if (gtak != null) gtakIdField.get(gtak) as? String else null
                     if (id == "gxu_nav_connectors") {
@@ -1315,7 +1397,6 @@ object NativeRobinHooks {
             }
 
             // 4. Hook section collapse ("projects") & Project folder long-press
-            val cktqClass = Class.forName(map.longClickLambdaClass, false, cl)
             val cktqInvoke = cktqClass.declaredMethods.first {
                 !Modifier.isStatic(it.modifiers) && it.parameterCount == 1 && !it.isBridge && !it.isSynthetic
             }.apply { isAccessible = true }
@@ -1332,13 +1413,49 @@ object NativeRobinHooks {
                                 notifyStateChanged(ctx)
                                 return@intercept hvudUnit
                             }
+                        } else if (arg.javaClass == ckuoClass && ckvgClassRef != null) {
+                            for (f in cktqObjFields) {
+                                val v = runCatching { f.get(chain.thisObject) }.getOrNull()
+                                if (v != null && ckvgClassRef.isInstance(v)) {
+                                    latestQuickLinkHandler = v
+                                    break
+                                }
+                            }
                         } else if (arg.javaClass == ckuvClass) {
                             val gtak = ckuvFieldB.get(arg)
                             val id = if (gtak != null) gtakIdField.get(gtak) as? String else null
                             if (id != null && id.startsWith("gxu_proj_")) {
                                 val projId = id.removePrefix("gxu_proj_")
-                                mainHandler.post { onProjectFolderLongClicked?.invoke(projId) }
-                                return@intercept hvudUnit
+                                val isShortClick = cktqObjFields.any { f ->
+                                    runCatching { ckvqClass.isInstance(f.get(chain.thisObject)) }.getOrDefault(false)
+                                }
+                                if (!isShortClick) {
+                                    if (latestSideNavHandler == null) {
+                                        for (tf in cktqObjFields) {
+                                            val holder = runCatching { tf.get(chain.thisObject) }.getOrNull() ?: continue
+                                            if (cktmClass.isInstance(holder)) {
+                                                latestSideNavHandler = holder
+                                                break
+                                            } else if (!holder.javaClass.name.startsWith("java.")) {
+                                                val hFields = instanceFieldsCache.getOrPut(holder.javaClass) {
+                                                    holder.javaClass.declaredFields
+                                                        .filter { !Modifier.isStatic(it.modifiers) && !it.type.isPrimitive }
+                                                        .onEach { it.isAccessible = true }
+                                                        .toTypedArray()
+                                                }
+                                                for (hf in hFields) {
+                                                    val hv = runCatching { hf.get(holder) }.getOrNull() ?: continue
+                                                    if (cktmClass.isInstance(hv)) {
+                                                        latestSideNavHandler = hv
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    mainHandler.post { onProjectFolderLongClicked?.invoke(projId) }
+                                    return@intercept hvudUnit
+                                }
                             }
                         }
                     }

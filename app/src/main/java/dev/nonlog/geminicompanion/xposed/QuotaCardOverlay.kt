@@ -1,10 +1,15 @@
 package dev.nonlog.geminicompanion.xposed
 
 import android.app.Activity
+import android.content.Context
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -14,7 +19,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.accessibility.AccessibilityNodeProvider
+import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -29,26 +34,96 @@ class QuotaCardOverlay(
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
     private val onSettingsChanged: (CompanionSettings) -> Unit,
 ) {
-    private var badgeContainer: LinearLayout? = null
-    private var row5hLbl: TextView? = null
-    private var row5hTrack: FrameLayout? = null
-    private var row5hBar: View? = null
-    private var row5hVal: TextView? = null
-    private var rowWkLbl: TextView? = null
-    private var rowWkTrack: FrameLayout? = null
-    private var rowWkBar: View? = null
-    private var rowWkVal: TextView? = null
+    private var badgeContainer: FrameLayout? = null
+    private var ringView: DualRingQuotaView? = null
+    private var lastRenderedDark: Boolean? = null
     private var latestQuota: QuotaSnapshot? = null
-    private var lastDrawerNodes: List<UiNodeSnapshot> = emptyList()
 
-    // Direct native AndroidView (SelectedAccountDisc host) reference inside Compose's AndroidViewsHandler.
-    // Its local (top, bottom, right) inside drawerContainer updates at true 120fps on the exact same
-    // layout pass as the footer — zero 100ms Compose AccessibilityNodeProvider lag, zero screen-coordinate drift.
-    private var avatarHostRef: java.lang.ref.WeakReference<View>? = null
-    private var lockedOffsetFromAvatarRight: Int = -1
-    private var lockedForDrawerWidth: Int = -1
-    private var cachedBadgeWidth: Int = 0
-    private var cachedBadgeHeight: Int = 0
+    private var lockedRelLeft: Int = -1
+    private var lockedRelTop: Int = -1
+    private var lockedDrawerWidth: Int = -1
+    private var lockedDrawerHeight: Int = -1
+
+    private class DualRingQuotaView(context: Context) : View(context) {
+        private val outerTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val innerTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val outerArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val innerArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val outerOval = RectF()
+        private val innerOval = RectF()
+
+        private var outerSweep: Float = 0f
+        private var innerSweep: Float = 0f
+        private var hasData: Boolean = false
+
+        private fun dpF(v: Float): Float = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics
+        )
+
+        fun update(
+            outerPct: Int?,
+            innerPct: Int?,
+            outerColor: Int,
+            innerColor: Int,
+            trackColor: Int,
+        ) {
+            val stroke = dpF(2.7f)
+            outerTrackPaint.strokeWidth = stroke
+            innerTrackPaint.strokeWidth = stroke
+            outerArcPaint.strokeWidth = stroke
+            innerArcPaint.strokeWidth = stroke
+            outerTrackPaint.color = trackColor
+            innerTrackPaint.color = trackColor
+            outerArcPaint.color = outerColor
+            innerArcPaint.color = innerColor
+            hasData = outerPct != null || innerPct != null
+            outerSweep = when {
+                outerPct == null || outerPct <= 0 -> 0f
+                outerPct >= 100 -> 360f
+                else -> (360f * (outerPct / 100f)).coerceIn(10f, 360f)
+            }
+            innerSweep = when {
+                innerPct == null || innerPct <= 0 -> 0f
+                innerPct >= 100 -> 360f
+                else -> (360f * (innerPct / 100f)).coerceIn(14f, 360f)
+            }
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val outerR = dpF(10.5f)
+            val innerR = dpF(5.8f)
+
+            outerTrackPaint.alpha = if (hasData) 255 else 150
+            innerTrackPaint.alpha = if (hasData) 255 else 150
+            canvas.drawCircle(cx, cy, outerR, outerTrackPaint)
+            canvas.drawCircle(cx, cy, innerR, innerTrackPaint)
+
+            if (outerSweep > 0f) {
+                outerOval.set(cx - outerR, cy - outerR, cx + outerR, cy + outerR)
+                canvas.drawArc(outerOval, -90f, outerSweep, false, outerArcPaint)
+            }
+            if (innerSweep > 0f) {
+                innerOval.set(cx - innerR, cy - innerR, cx + innerR, cy + innerR)
+                canvas.drawArc(innerOval, -90f, innerSweep, false, innerArcPaint)
+            }
+        }
+    }
 
     fun loadInitial() {
         val cached = CompanionBridge.loadQuota(activity)
@@ -100,7 +175,6 @@ class QuotaCardOverlay(
         settings: CompanionSettings,
         drawerVisible: Boolean,
     ) {
-        lastDrawerNodes = drawerNodes
         if (!settings.enabled || !settings.quotaCardEnabled || !drawerVisible) {
             badgeContainer?.let { hideBadgeSilently(it) }
             return
@@ -108,7 +182,7 @@ class QuotaCardOverlay(
 
         val badge = ensureBadgeView(drawerContainer)
         renderBadge(settings)
-        val positioned = positionBadgeInStaticFooter(badge, drawerContainer, drawerNodes)
+        val positioned = calibrateAndPositionBesideSettings(badge, drawerContainer, drawerNodes)
         if (!positioned) {
             hideBadgeSilently(badge)
             return
@@ -116,19 +190,13 @@ class QuotaCardOverlay(
         revealBadgeCleanly(badge, drawerContainer)
     }
 
-    /**
-     * True 120fps per-frame tracker invoked from decorView's OnPreDrawListener ONLY while the sidebar is open.
-     * Anchors strictly to the live native Android `SelectedAccountDisc` host view (`avatarHost`) inside
-     * Compose's `AndroidViewsHandler` using local layout coordinates — ZERO `AccessibilityNodeProvider`
-     * polling and ZERO `View.GONE` transitions (which would trigger `requestLayout()` loops on DecorView).
-     */
     fun syncPreDrawFrame(drawerContainer: ViewGroup, settings: CompanionSettings) {
         val badge = badgeContainer ?: return
         if (!settings.enabled || !settings.quotaCardEnabled || drawerContainer.visibility != View.VISIBLE) {
             hideBadgeSilently(badge)
             return
         }
-        val ok = applyFooterGeometryFromAvatarHost(badge, drawerContainer)
+        val ok = applyLockedGeometry(badge, drawerContainer)
         if (!ok) {
             hideBadgeSilently(badge)
         } else {
@@ -140,10 +208,7 @@ class QuotaCardOverlay(
         badgeContainer?.let { hideBadgeSilently(it) }
     }
 
-    private fun hideBadgeSilently(badge: LinearLayout) {
-        // CRITICAL: Always use View.INVISIBLE instead of View.GONE!
-        // In Android View.setFlags(), toggling GONE <-> INVISIBLE calls requestLayout() up to DecorView,
-        // firing OnGlobalLayoutListener in an infinite loop and disrupting Compose BasicTextField IME focus.
+    private fun hideBadgeSilently(badge: View) {
         if (badge.isClickable) badge.isClickable = false
         if (badge.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) {
             badge.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -153,7 +218,7 @@ class QuotaCardOverlay(
         }
     }
 
-    private fun revealBadgeCleanly(badge: LinearLayout, drawerContainer: ViewGroup) {
+    private fun revealBadgeCleanly(badge: View, drawerContainer: ViewGroup) {
         if (badge.alpha != 1f) badge.alpha = 1f
         if (!badge.isClickable) badge.isClickable = true
         if (badge.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_AUTO) {
@@ -170,6 +235,10 @@ class QuotaCardOverlay(
     private fun dp(v: Float): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v, activity.resources.displayMetrics
     ).toInt()
+
+    private fun dpF(v: Float): Float = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP, v, activity.resources.displayMetrics
+    )
 
     private fun isDarkTheme(drawerContainer: ViewGroup? = null): Boolean {
         val ctx = drawerContainer?.context ?: activity
@@ -191,117 +260,13 @@ class QuotaCardOverlay(
         return imeBottom > dp(24f)
     }
 
-    private fun ensureBadgeMeasured(badge: LinearLayout, drawerW: Int) {
-        if (cachedBadgeWidth <= 0 || cachedBadgeHeight <= 0 || badge.width <= 0) {
-            badge.measure(
-                View.MeasureSpec.makeMeasureSpec(drawerW, View.MeasureSpec.AT_MOST),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-            )
-            cachedBadgeWidth = badge.measuredWidth.coerceAtLeast(dp(102f))
-            cachedBadgeHeight = badge.measuredHeight.coerceAtLeast(dp(24f))
-        }
-    }
+    private fun badgeSizePx(): Int = dp(48f)
 
-    /**
-     * Locates the native Compose `AndroidViewHolder` wrapping `SelectedAccountDisc` (the user's
-     * footer avatar circle) inside `drawerContainer`. Its `(top, bottom, right)` in `AndroidViewsHandler`
-     * matches `drawerContainer`'s local coordinate space 1:1 and updates synchronously on every layout frame.
-     */
-    private fun isDescendantOf(child: View, ancestor: ViewGroup): Boolean {
-        var cur = child.parent
-        var guard = 0
-        while (cur != null && guard < 12) {
-            if (cur === ancestor) return true
-            cur = cur.parent
-            guard++
-        }
-        return false
-    }
-
-    private fun findAvatarHostView(drawerContainer: ViewGroup): View? {
-        avatarHostRef?.get()?.let { cached ->
-            if (cached.isAttachedToWindow && cached.isShown && isDescendantOf(cached, drawerContainer)) {
-                return cached
-            }
-        }
-        val queue = ArrayDeque<View>()
-        queue.add(drawerContainer)
-        while (queue.isNotEmpty()) {
-            val v = queue.removeFirst()
-            if (v === badgeContainer) continue
-            val name = v.javaClass.name
-            if (name.endsWith("SelectedAccountDisc") || name.contains("SelectedAccountDisc")) {
-                val host = (v.parent as? View)?.takeIf { it !== drawerContainer } ?: v
-                avatarHostRef = java.lang.ref.WeakReference(host)
-                return host
-            }
-            if (v is ViewGroup) {
-                for (i in 0 until v.childCount) {
-                    queue.add(v.getChildAt(i))
-                }
-            }
-        }
-        return null
-    }
-
-    private fun computeAvatarLocalRect(avatarHost: View, drawerContainer: ViewGroup): Rect {
-        var localLeft = avatarHost.left + avatarHost.translationX.toInt()
-        var localTop = avatarHost.top + avatarHost.translationY.toInt()
-        var p = avatarHost.parent as? View
-        var guard = 0
-        while (p != null && p !== drawerContainer && guard < 8) {
-            localLeft += p.left + p.translationX.toInt()
-            localTop += p.top + p.translationY.toInt()
-            p = p.parent as? View
-            guard++
-        }
-        return Rect(localLeft, localTop, localLeft + avatarHost.width, localTop + avatarHost.height)
-    }
-
-    private fun applyFooterGeometryFromAvatarHost(
-        badge: LinearLayout,
-        drawerContainer: ViewGroup,
-    ): Boolean {
-        val drawerH = drawerContainer.height
-        val drawerW = drawerContainer.width
-        if (drawerH <= 0 || drawerW <= 0) return false
-        if (drawerContainer.visibility != View.VISIBLE) return false
-        if (isImeVisible(drawerContainer)) return false
-
-        val avatarHost = findAvatarHostView(drawerContainer) ?: return false
-        if (avatarHost.visibility != View.VISIBLE || avatarHost.height < dp(24f)) return false
-
-        val av = computeAvatarLocalRect(avatarHost, drawerContainer)
-        // Only display when the footer is actually resting in the bottom zone (not lifted by an open IME)
-        if (av.bottom < drawerH - dp(120f) || av.top < 0 || av.top >= drawerH || av.right < dp(24f)) return false
-
-        ensureBadgeMeasured(badge, drawerW)
-        val badgeW = cachedBadgeWidth
-        val badgeH = cachedBadgeHeight
-
-        val offsetX = if (lockedOffsetFromAvatarRight > 0) {
-            lockedOffsetFromAvatarRight
-        } else {
-            val estProfileRight = av.right + dp(56f)
-            val estSettingsLeft = drawerW - dp(52f)
-            val estLeft = (estProfileRight + (estSettingsLeft - estProfileRight - badgeW) / 2)
-                .coerceIn(dp(118f), (estSettingsLeft - badgeW - dp(8f)).coerceAtLeast(dp(118f)))
-            (estLeft - av.right).coerceAtLeast(dp(56f))
-        }
-        // Anchor BOTH X and Y directly to the live native avatarHost so even if Compose slides
-        // the inner sheet horizontally inside drawerContainer, badge tracks it 1:1 at 120fps!
-        val targetLeft = av.right + offsetX
-        if (targetLeft + badgeW > drawerW - dp(8f) || targetLeft < 0) return false
-        val avatarCenterY = (av.top + av.bottom) / 2
-        val targetTop = (avatarCenterY - badgeH / 2).coerceIn(0, (drawerH - badgeH).coerceAtLeast(0))
-
+    private fun applyTranslation(badge: FrameLayout, targetLeft: Int, targetTop: Int) {
+        val size = badgeSizePx()
         val lp = badge.layoutParams as? FrameLayout.LayoutParams
-        if (lp == null || lp.gravity != (Gravity.TOP or Gravity.START) || lp.marginStart != 0 || lp.topMargin != 0) {
-            badge.layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.START,
-            )
+        if (lp == null || lp.width != size || lp.height != size || lp.gravity != (Gravity.TOP or Gravity.START) || lp.marginStart != 0 || lp.topMargin != 0) {
+            badge.layoutParams = FrameLayout.LayoutParams(size, size, Gravity.TOP or Gravity.START)
         }
         val tx = targetLeft.toFloat()
         val ty = targetTop.toFloat()
@@ -311,103 +276,103 @@ class QuotaCardOverlay(
         if (kotlin.math.abs(badge.translationY - ty) >= 0.5f) {
             badge.translationY = ty
         }
+    }
+
+    private fun applyLockedGeometry(badge: FrameLayout, drawerContainer: ViewGroup): Boolean {
+        val drawerW = drawerContainer.width
+        val drawerH = drawerContainer.height
+        if (drawerW <= 0 || drawerH <= 0) return false
+        if (drawerContainer.visibility != View.VISIBLE) return false
+        if (isImeVisible(drawerContainer)) return false
+        if (lockedRelLeft < 0 || lockedRelTop < 0 || lockedDrawerWidth != drawerW || lockedDrawerHeight != drawerH) {
+            return false
+        }
+        applyTranslation(badge, lockedRelLeft, lockedRelTop)
         return true
     }
 
-    /**
-     * Calibrates the exact horizontal centering (`lockedRestLeft`) between `Adam/ULTRA` and `Settings`
-     * strictly when `drawerContainer` is stationary at rest (`abs(translationX) < 1f`), then delegates
-     * actual positioning to [applyFooterGeometryFromAvatarHost] (120fps native `SelectedAccountDisc` View).
-     */
-    private fun positionBadgeInStaticFooter(
-        badge: LinearLayout,
+    private fun calibrateAndPositionBesideSettings(
+        badge: FrameLayout,
         drawerContainer: ViewGroup,
         drawerNodes: List<UiNodeSnapshot>,
     ): Boolean {
-        val drawerH = drawerContainer.height
         val drawerW = drawerContainer.width
-        if (drawerH <= 0 || drawerW <= 0) return false
+        val drawerH = drawerContainer.height
+        if (drawerW <= 0 || drawerH <= 0) return false
         if (drawerContainer.visibility != View.VISIBLE) return false
         if (isImeVisible(drawerContainer)) return false
 
-        // Only calibrate horizontal centering ONCE per drawer width when drawerContainer is 100%
-        // at rest AND unscaled (OverlappingDrawerLayout animates scaleX/scaleY ~0.92 -> 1.0 during
-        // swipe open/close; calibrating while scaleX < 1.0 corrupts lockedOffsetFromAvatarRight with
-        // scaled getBoundsInScreen() coords and causes a 16-22px horizontal snap 180ms after swipe!).
-        val containerAtRest =
-            kotlin.math.abs(drawerContainer.translationX) < 1f &&
-            kotlin.math.abs(drawerContainer.translationY) < 1f &&
-            kotlin.math.abs(drawerContainer.scaleX - 1f) < 0.002f &&
-            kotlin.math.abs(drawerContainer.scaleY - 1f) < 0.002f
-        val needsCalibration = lockedOffsetFromAvatarRight <= 0 || lockedForDrawerWidth != drawerW
+        val drawerLoc = IntArray(2)
+        drawerContainer.getLocationOnScreen(drawerLoc)
+        val drawerLeft = drawerLoc[0]
+        val drawerTop = drawerLoc[1]
+        val size = badgeSizePx()
 
-        if (containerAtRest && needsCalibration) {
-            val containerLoc = IntArray(2)
-            drawerContainer.getLocationOnScreen(containerLoc)
-            val drawerLeft = containerLoc[0]
-            val drawerTop = containerLoc[1]
-            if (kotlin.math.abs(drawerLeft) <= 2) {
-                val footerZoneTop = drawerTop + drawerH - dp(108f)
-
-                val settingsNode = drawerNodes.lastOrNull {
-                    it.bounds.top >= footerZoneTop &&
-                        it.bounds.right > drawerLeft + dp(180f) &&
-                        (it.contentDesc.equals("Settings", ignoreCase = true) ||
-                            it.text.equals("Settings", ignoreCase = true) ||
-                            it.contentDesc.contains("设置"))
-                }
-                if (settingsNode != null) {
-                    ensureBadgeMeasured(badge, drawerW)
-                    val badgeW = cachedBadgeWidth
-                    val gearCenterY = settingsNode.bounds.centerY()
-                    val settingsLeft = settingsNode.bounds.left
-                    val settingsRight = settingsNode.bounds.right
-
-                    val acctName = NativeRobinHooks.footerAccountName
-                    val tierLbl = NativeRobinHooks.footerTierLabel
-                    val knownProfileLabels = buildSet {
-                        if (acctName.isNotBlank()) add(acctName.lowercase())
-                        if (tierLbl.isNotBlank()) add(tierLbl.lowercase())
-                        add("ultra")
-                        add("advanced")
-                        add("pro")
-                        add("plus")
-                    }
-                    val profileNodes = drawerNodes.filter { n ->
-                        val txt = n.text.trim()
-                        txt.isNotEmpty() &&
-                            knownProfileLabels.contains(txt.lowercase()) &&
-                            kotlin.math.abs(n.bounds.centerY() - gearCenterY) <= dp(24f) &&
-                            n.bounds.right < settingsLeft - dp(80f)
-                    }
-                    val minProfileLeft = profileNodes.minOfOrNull { it.bounds.left } ?: -1
-                    if (profileNodes.isNotEmpty() &&
-                        minProfileLeft >= drawerLeft + dp(54f) &&
-                        (settingsRight - drawerLeft) >= (drawerW * 0.88f).toInt()
-                    ) {
-                        val profileRight = profileNodes.maxOf { it.bounds.right }
-                        val relProfileRight = profileRight - drawerLeft
-                        val relSettingsLeft = settingsLeft - drawerLeft
-                        val centeredLeft = relProfileRight + (relSettingsLeft - relProfileRight - badgeW) / 2
-                        val minLeft = (relProfileRight + dp(8f)).coerceAtLeast(dp(108f))
-                        val maxLeft = (relSettingsLeft - badgeW - dp(8f)).coerceAtLeast(minLeft)
-                        val calibratedLeft = centeredLeft.coerceIn(minLeft, maxLeft)
-                        findAvatarHostView(drawerContainer)?.let { avHost ->
-                            val av = computeAvatarLocalRect(avHost, drawerContainer)
-                            if (av.right > dp(24f) && calibratedLeft > av.right) {
-                                lockedOffsetFromAvatarRight = calibratedLeft - av.right
-                                lockedForDrawerWidth = drawerW
-                            }
-                        }
-                    }
-                }
+        val settingsNode = drawerNodes
+            .filter { n ->
+                val isSettingsLabel = n.contentDesc.equals("Settings", ignoreCase = true) ||
+                    n.contentDesc.equals("设置", ignoreCase = true) ||
+                    n.text.equals("Settings", ignoreCase = true) ||
+                    n.text.equals("设置", ignoreCase = true)
+                if (!isSettingsLabel) return@filter false
+                val relCy = n.bounds.centerY() - drawerTop
+                val relCx = n.bounds.centerX() - drawerLeft
+                relCy >= drawerH - dp(220f) &&
+                    relCy < drawerH &&
+                    relCx >= dp(12f) &&
+                    relCx <= drawerW - dp(12f) &&
+                    n.bounds.height() in dp(12f)..dp(96f)
             }
+            .maxByOrNull { it.bounds.centerY() }
+
+        if (settingsNode != null) {
+            val relCx = settingsNode.bounds.centerX() - drawerLeft
+            val relCy = settingsNode.bounds.centerY() - drawerTop
+            val halfPill = dp(24f)
+            val settingsPillRight = maxOf(settingsNode.bounds.right - drawerLeft, relCx + halfPill)
+            val settingsPillLeft = minOf(settingsNode.bounds.left - drawerLeft, relCx - halfPill)
+            val gap = dp(12f)
+            val rightCandidate = settingsPillRight + gap
+            val targetLeft = if (rightCandidate + size <= drawerW - dp(12f)) {
+                rightCandidate
+            } else {
+                (settingsPillLeft - gap - size).coerceAtLeast(dp(12f))
+            }
+            val targetTop = (relCy - size / 2).coerceIn(0, (drawerH - size).coerceAtLeast(0))
+
+            val isDrawerAtRest = kotlin.math.abs(drawerContainer.translationX) < 1f &&
+                kotlin.math.abs(drawerContainer.scaleX - 1f) < 0.002f
+            if (isDrawerAtRest) {
+                lockedRelLeft = targetLeft
+                lockedRelTop = targetTop
+                lockedDrawerWidth = drawerW
+                lockedDrawerHeight = drawerH
+            }
+            applyTranslation(badge, targetLeft, targetTop)
+            return true
         }
 
-        return applyFooterGeometryFromAvatarHost(badge, drawerContainer)
+        return applyLockedGeometry(badge, drawerContainer)
     }
 
-    private fun ensureBadgeView(drawerContainer: ViewGroup): LinearLayout {
+    private fun stylePillBackground(pill: FrameLayout, dark: Boolean) {
+        val fillColor = Color.parseColor(if (dark) "#282A2C" else "#FFFFFF")
+        val strokeColor = Color.parseColor(if (dark) "#1FFFFFFF" else "#14000000")
+        val rippleColor = Color.parseColor(if (dark) "#26F2F2F2" else "#181F1F1F")
+        val shape = GradientDrawable().apply {
+            this.shape = GradientDrawable.OVAL
+            setColor(fillColor)
+            setStroke(dp(0.75f).coerceAtLeast(1), strokeColor)
+        }
+        val mask = GradientDrawable().apply {
+            this.shape = GradientDrawable.OVAL
+            setColor(Color.WHITE)
+        }
+        pill.background = RippleDrawable(ColorStateList.valueOf(rippleColor), shape, mask)
+        pill.elevation = dpF(3f)
+    }
+
+    private fun ensureBadgeView(drawerContainer: ViewGroup): FrameLayout {
         badgeContainer?.let { existing ->
             if (existing.parent !== drawerContainer) {
                 (existing.parent as? ViewGroup)?.removeView(existing)
@@ -417,149 +382,78 @@ class QuotaCardOverlay(
         }
 
         val dark = isDarkTheme(drawerContainer)
-        val textColor = if (dark) Color.parseColor("#C4C7C5") else Color.parseColor("#444746")
-        val trackColor = if (dark) Color.parseColor("#333537") else Color.parseColor("#DDE3EA")
-        val rippleColor = Color.parseColor(if (dark) "#1FF2F2F2" else "#141F1F1F")
-
-        val card = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4f), dp(1f), dp(4f), dp(1f))
-            // Completely borderless / backgroundless at rest (subtle rounded ripple only when tapped)
-            val mask = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = dp(8f).toFloat()
-            }
-            background = RippleDrawable(ColorStateList.valueOf(rippleColor), null, mask)
-            elevation = 0f
+        val size = badgeSizePx()
+        val pill = FrameLayout(activity).apply {
+            visibility = View.INVISIBLE
             isClickable = true
             isFocusable = false
             isFocusableInTouchMode = false
+            contentDescription = "Usage limits"
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setOval(0, 0, view.width, view.height)
+                }
+            }
+            clipToOutline = true
             setOnClickListener { showQuotaBottomSheet() }
         }
+        stylePillBackground(pill, dark)
+        lastRenderedDark = dark
 
-        fun buildRow(prefix: String, accentHex: String, topMarginDp: Float = 0f): Array<View> {
-            val row = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply {
-                    if (topMarginDp > 0f) topMargin = dp(topMarginDp)
-                }
-            }
-            val lbl = TextView(activity).apply {
-                text = prefix
-                includeFontPadding = false
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                setTextColor(textColor)
-                layoutParams = LinearLayout.LayoutParams(dp(18f), ViewGroup.LayoutParams.WRAP_CONTENT)
-            }
-            val track = FrameLayout(activity).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(48f), dp(3.5f)).apply {
-                    marginStart = dp(4f)
-                    marginEnd = dp(5f)
-                }
-                background = GradientDrawable().apply {
-                    setColor(trackColor)
-                    cornerRadius = dp(99f).toFloat()
-                }
-            }
-            val fill = View(activity).apply {
-                layoutParams = FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor(accentHex))
-                    cornerRadius = dp(99f).toFloat()
-                }
-            }
-            track.addView(fill)
-
-            val pctTv = TextView(activity).apply {
-                text = "--%"
-                includeFontPadding = false
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                setTextColor(textColor)
-                typeface = Typeface.create("google-sans-medium", Typeface.NORMAL)
-                gravity = Gravity.END
-                layoutParams = LinearLayout.LayoutParams(dp(30f), ViewGroup.LayoutParams.WRAP_CONTENT)
-            }
-
-            row.addView(lbl)
-            row.addView(track)
-            row.addView(pctTv)
-            return arrayOf(row, lbl, track, fill, pctTv)
+        val rings = DualRingQuotaView(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
         }
+        pill.addView(rings)
+        pill.layoutParams = FrameLayout.LayoutParams(size, size, Gravity.TOP or Gravity.START)
+        drawerContainer.addView(pill)
 
-        val r5 = buildRow("5h", if (dark) "#A8C7FA" else "#0B57D0", topMarginDp = 0f)
-        val rW = buildRow("7d", if (dark) "#7CACF8" else "#1A73E8", topMarginDp = 3.5f)
-
-        card.addView(r5[0])
-        card.addView(rW[0])
-
-        card.layoutParams = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.START,
-        )
-        drawerContainer.addView(card)
-
-        badgeContainer = card
-        row5hLbl = r5[1] as TextView
-        row5hTrack = r5[2] as FrameLayout
-        row5hBar = r5[3]
-        row5hVal = r5[4] as TextView
-        rowWkLbl = rW[1] as TextView
-        rowWkTrack = rW[2] as FrameLayout
-        rowWkBar = rW[3]
-        rowWkVal = rW[4] as TextView
-        return card
+        badgeContainer = pill
+        ringView = rings
+        return pill
     }
 
     private fun severityColor(usedPct: Int, dark: Boolean, defaultHex: String): Int {
         return when {
-            usedPct >= 85 -> Color.parseColor(if (dark) "#F28B82" else "#B3261E")
+            usedPct >= 85 -> Color.parseColor(if (dark) "#F28B82" else "#D93025")
             usedPct >= 60 -> Color.parseColor(if (dark) "#FDD663" else "#D97706")
             else -> Color.parseColor(defaultHex)
         }
     }
 
     private fun renderBadge(settings: CompanionSettings) {
+        val pill = badgeContainer ?: return
+        val rings = ringView ?: return
         val snap = latestQuota
-        val dark = isDarkTheme(badgeContainer?.parent as? ViewGroup)
-        val textColor = if (dark) Color.parseColor("#C4C7C5") else Color.parseColor("#444746")
-        val trackColor = if (dark) Color.parseColor("#333537") else Color.parseColor("#DDE3EA")
-        row5hLbl?.setTextColor(textColor)
-        rowWkLbl?.setTextColor(textColor)
-        row5hVal?.setTextColor(textColor)
-        rowWkVal?.setTextColor(textColor)
-        (row5hTrack?.background as? GradientDrawable)?.setColor(trackColor)
-        (rowWkTrack?.background as? GradientDrawable)?.setColor(trackColor)
-        val trackWidthPx = dp(48f)
-
-        fun updateRow(win: QuotaWindow?, fill: View?, tv: TextView?, defaultHex: String) {
-            if (fill == null || tv == null) return
-            if (win == null) {
-                if (tv.text?.toString() != "--%") tv.text = "--%"
-                if (fill.layoutParams.width != 0) {
-                    fill.layoutParams = fill.layoutParams.apply { width = 0 }
-                }
-                return
-            }
-            val shown = if (settings.showRemainingMode) win.remainingPct else win.usedPct
-            val nextText = "$shown%"
-            if (tv.text?.toString() != nextText) {
-                tv.text = nextText
-            }
-            val nextWidth = (trackWidthPx * (shown / 100f)).toInt().coerceAtLeast(if (shown > 0) dp(2f) else 0)
-            if (fill.layoutParams.width != nextWidth) {
-                fill.layoutParams = fill.layoutParams.apply { width = nextWidth }
-            }
-            (fill.background as? GradientDrawable)?.setColor(severityColor(win.usedPct, dark, defaultHex))
+        val dark = isDarkTheme(pill.parent as? ViewGroup)
+        if (lastRenderedDark != dark) {
+            stylePillBackground(pill, dark)
+            lastRenderedDark = dark
         }
 
-        updateRow(snap?.fiveHour, row5hBar, row5hVal, if (dark) "#A8C7FA" else "#0B57D0")
-        updateRow(snap?.weekly, rowWkBar, rowWkVal, if (dark) "#7CACF8" else "#1A73E8")
+        val trackColor = Color.parseColor(if (dark) "#3C4043" else "#E6EAEF")
+        val fiveHour = snap?.fiveHour
+        val weekly = snap?.weekly
+        val outerShown = fiveHour?.let { if (settings.showRemainingMode) it.remainingPct else it.usedPct }
+        val innerShown = weekly?.let { if (settings.showRemainingMode) it.remainingPct else it.usedPct }
+        val outerColor = severityColor(fiveHour?.usedPct ?: 0, dark, if (dark) "#8AB4F8" else "#1A73E8")
+        val innerColor = severityColor(weekly?.usedPct ?: 0, dark, if (dark) "#C58AF9" else "#8430CE")
+
+        rings.update(
+            outerPct = outerShown,
+            innerPct = innerShown,
+            outerColor = outerColor,
+            innerColor = innerColor,
+            trackColor = trackColor,
+        )
+        pill.contentDescription = if (outerShown != null || innerShown != null) {
+            val suffix = if (settings.showRemainingMode) "left" else "used"
+            "Usage limits: 5h ${outerShown ?: "--"}% $suffix, 7d ${innerShown ?: "--"}% $suffix"
+        } else {
+            "Usage limits"
+        }
     }
 
     private fun showQuotaBottomSheet() {
@@ -658,8 +552,8 @@ class QuotaCardOverlay(
                 body.addView(card)
             }
 
-            addMetricCard("5-hour limit", snap?.fiveHour, false, if (p.dark) "#A8C7FA" else "#0B57D0")
-            addMetricCard("Weekly limit", snap?.weekly, true, if (p.dark) "#7CACF8" else "#1A73E8")
+            addMetricCard("5-hour limit", snap?.fiveHour, false, if (p.dark) "#8AB4F8" else "#1A73E8")
+            addMetricCard("Weekly limit", snap?.weekly, true, if (p.dark) "#C58AF9" else "#8430CE")
 
             val toggleRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
