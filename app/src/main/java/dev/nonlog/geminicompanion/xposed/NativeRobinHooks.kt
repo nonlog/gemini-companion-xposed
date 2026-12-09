@@ -210,8 +210,10 @@ object NativeRobinHooks {
     private const val PROJECT_CHAT_INDENT = "\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0"
     private const val PROJECT_CHAT_MARKER = "\u200B"
     private const val PROJECT_CHAT_START_PADDING_DP = 24.0f
-    private const val COMPOSE_BLUE_PILL_DARK_LONG = 0xFF0842A0L shl 32
+    private const val COMPOSE_BLUE_PILL_DARK_LONG = 0xFFA8C7FAL shl 32
+    private const val COMPOSE_BLUE_PILL_DARK_FG_LONG = 0xFF062E6FL shl 32
     private const val COMPOSE_BLUE_PILL_LIGHT_LONG = 0xFFD3E3FDL shl 32
+    private const val COMPOSE_BLUE_PILL_LIGHT_FG_LONG = 0xFF041E49L shl 32
     private const val DELETE_BTN_WRAPPED_TAG = 0x47585544
 
     @Volatile
@@ -1707,10 +1709,16 @@ object NativeRobinHooks {
                             m.returnType == bncsClass
                     }?.apply { isAccessible = true }
 
-                    val bncsSelectedBgField = bncsClass.declaredFields
+                    val bncsLongFields = bncsClass.declaredFields
                         .filter { !Modifier.isStatic(it.modifiers) && it.type == Long::class.javaPrimitiveType }
+                        .sortedBy { it.name }
                         .onEach { it.isAccessible = true }
-                        .getOrNull(4)
+                    val bncsSelectedBgField = bncsLongFields.getOrNull(4)
+                    val bncsSelectedFgFields = listOfNotNull(
+                        bncsLongFields.getOrNull(5),
+                        bncsLongFields.getOrNull(6),
+                        bncsLongFields.getOrNull(7),
+                    )
 
                     val modifierIface = bndoMethod.parameterTypes[1]
                     val modifierCompanion = modifierIface.declaredFields
@@ -1791,8 +1799,9 @@ object NativeRobinHooks {
                                     android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
                                     android.content.res.Configuration.UI_MODE_NIGHT_YES
                                 val pillColorLong = if (isDark) COMPOSE_BLUE_PILL_DARK_LONG else COMPOSE_BLUE_PILL_LIGHT_LONG
+                                val pillFgLong = if (isDark) COMPOSE_BLUE_PILL_DARK_FG_LONG else COMPOSE_BLUE_PILL_LIGHT_FG_LONG
                                 val tintedBncs = runCatching {
-                                    if (bncsCopySelectedBgMethod != null) {
+                                    val copy = if (bncsCopySelectedBgMethod != null) {
                                         bncsCopySelectedBgMethod.invoke(null, newBncs, pillColorLong, 8175)
                                     } else if (bncsSelectedBgField != null) {
                                         shallowClone(newBncs).also { cloned ->
@@ -1800,6 +1809,11 @@ object NativeRobinHooks {
                                         }
                                     } else {
                                         null
+                                    }
+                                    copy?.also { c ->
+                                        for (fgField in bncsSelectedFgFields) {
+                                            fgField.setLong(c, pillFgLong)
+                                        }
                                     }
                                 }.getOrNull()
                                 if (tintedBncs != null) {
