@@ -48,6 +48,7 @@ data class ProjectStoreState(
     val projects: List<ProjectFolder> = emptyList(),
     val updatedAt: Long = 0L,
     val deletedProjects: Map<String, Long> = emptyMap(),
+    val removedChats: Map<String, Long> = emptyMap(),
 ) {
     fun toJsonString(indent: Int = 0): String {
         val root = JSONObject()
@@ -60,6 +61,13 @@ data class ProjectStoreState(
                 if (k.isNotBlank() && ts > 0L) delObj.put(k, ts)
             }
             root.put("deletedProjects", delObj)
+        }
+        if (removedChats.isNotEmpty()) {
+            val remObj = JSONObject()
+            for ((k, ts) in removedChats) {
+                if (k.isNotBlank() && ts > 0L) remObj.put(k, ts)
+            }
+            root.put("removedChats", remObj)
         }
         val arr = JSONArray()
         for (p in projects) {
@@ -200,21 +208,40 @@ data class ProjectStoreState(
                 p.copy(items = filtered)
             }
         }
-        return copy(sectionCollapsed = false, projects = updated)
+        val nextRemoved = if (removedChats.containsKey(normId)) {
+            removedChats.toMutableMap().apply { remove(normId) }
+        } else {
+            removedChats
+        }
+        return copy(sectionCollapsed = false, projects = updated, updatedAt = nowMs, removedChats = nextRemoved)
     }
 
-    fun removeChat(convId: String? = null, title: String? = null): ProjectStoreState {
+    fun removeChat(convId: String? = null, title: String? = null, nowMs: Long = System.currentTimeMillis()): ProjectStoreState {
         val normId = normalizeConvId(convId)
         val normTitle = title?.trim()?.lowercase(Locale.US).orEmpty()
-        return copy(
-            projects = projects.map { p ->
-                p.copy(
-                    items = p.items.filterNot {
-                        (normId.isNotEmpty() && it.convId == normId) ||
-                            (normTitle.isNotEmpty() && it.title.trim().lowercase(Locale.US) == normTitle)
+        val nextRemoved = removedChats.toMutableMap()
+        if (normId.isNotEmpty()) {
+            nextRemoved[normId] = maxOf(nextRemoved[normId] ?: 0L, nowMs)
+        }
+        val updatedProjects = projects.map { p ->
+            val kept = ArrayList<ProjectChatItem>(p.items.size)
+            for (item in p.items) {
+                val matched = (normId.isNotEmpty() && item.convId == normId) ||
+                    (normTitle.isNotEmpty() && item.title.trim().lowercase(Locale.US) == normTitle)
+                if (matched) {
+                    if (item.convId.isNotEmpty()) {
+                        nextRemoved[item.convId] = maxOf(nextRemoved[item.convId] ?: 0L, nowMs)
                     }
-                )
+                } else {
+                    kept.add(item)
+                }
             }
+            p.copy(items = kept)
+        }
+        return copy(
+            projects = updatedProjects,
+            updatedAt = maxOf(updatedAt, nowMs),
+            removedChats = nextRemoved,
         )
     }
 
@@ -225,6 +252,12 @@ data class ProjectStoreState(
                 mergedDeleted[k] = maxOf(mergedDeleted[k] ?: 0L, ts)
             }
         }
+        val mergedRemoved = LinkedHashMap<String, Long>(removedChats)
+        for ((k, ts) in incoming.removedChats) {
+            if (k.isNotBlank() && ts > 0L) {
+                mergedRemoved[k] = maxOf(mergedRemoved[k] ?: 0L, ts)
+            }
+        }
 
         fun isDeleted(p: ProjectFolder): Boolean {
             val delById = mergedDeleted[p.id] ?: 0L
@@ -233,7 +266,15 @@ data class ProjectStoreState(
             return delAt > 0L && delAt >= p.updatedAt
         }
 
-        val mutable = projects.filterNot { isDeleted(it) }.toMutableList()
+        fun isChatRemoved(it: ProjectChatItem): Boolean {
+            val remAt = mergedRemoved[it.convId] ?: 0L
+            return remAt > 0L && remAt >= it.addedAt
+        }
+
+        val mutable = projects
+            .filterNot { isDeleted(it) }
+            .map { p -> p.copy(items = p.items.filterNot { isChatRemoved(it) }) }
+            .toMutableList()
         for (inc in incoming.projects) {
             if (isDeleted(inc)) continue
             val idx = mutable.indexOfFirst {
@@ -244,6 +285,7 @@ data class ProjectStoreState(
                 val existingIds = cur.items.map { it.convId }.toMutableSet()
                 val mergedItems = cur.items.toMutableList()
                 for (it in inc.items) {
+                    if (isChatRemoved(it)) continue
                     if (existingIds.add(it.convId)) mergedItems.add(it)
                 }
                 val preferIncomingMeta = inc.updatedAt > cur.updatedAt
@@ -256,13 +298,14 @@ data class ProjectStoreState(
                     updatedAt = maxOf(cur.updatedAt, inc.updatedAt),
                 )
             } else {
-                mutable.add(inc)
+                mutable.add(inc.copy(items = inc.items.filterNot { isChatRemoved(it) }))
             }
         }
         return copy(
             projects = mutable,
             updatedAt = maxOf(updatedAt, incoming.updatedAt),
             deletedProjects = mergedDeleted,
+            removedChats = mergedRemoved,
         )
     }
 
@@ -297,11 +340,22 @@ data class ProjectStoreState(
                         if (k.isNotEmpty() && ts > 0L) delMap[k] = ts
                     }
                 }
+                val remMap = LinkedHashMap<String, Long>()
+                val remObj = obj.optJSONObject("removedChats")
+                if (remObj != null) {
+                    val keys = remObj.keys()
+                    while (keys.hasNext()) {
+                        val k = normalizeConvId(keys.next())
+                        val ts = remObj.optLong(k, 0L)
+                        if (k.isNotEmpty() && ts > 0L) remMap[k] = ts
+                    }
+                }
                 val arr = obj.optJSONArray("projects")
                     ?: return ProjectStoreState(
                         sectionCollapsed = secCollapsed,
                         updatedAt = storeUpdatedAt,
                         deletedProjects = delMap,
+                        removedChats = remMap,
                     )
                 val seenProjIds = mutableSetOf<String>()
                 val folders = mutableListOf<ProjectFolder>()
@@ -344,6 +398,7 @@ data class ProjectStoreState(
                     projects = folders,
                     updatedAt = storeUpdatedAt,
                     deletedProjects = delMap,
+                    removedChats = remMap,
                 )
             } catch (_: Throwable) {
                 ProjectStoreState()

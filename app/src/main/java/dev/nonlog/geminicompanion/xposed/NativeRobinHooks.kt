@@ -1155,10 +1155,15 @@ object NativeRobinHooks {
                             projectChildren.add(folderItem)
 
                             if (!proj.collapsed) {
-                                for (chat in proj.items) {
+                                val resolvedChats = proj.items.map { chat ->
                                     val normCid = ProjectStoreState.normalizeConvId(chat.convId)
                                     val matched = knownThreadsByConvId[normCid]
                                         ?: knownThreadsByTitle[chat.title.trim().lowercase(Locale.US)]
+                                    Triple(chat, normCid, matched)
+                                }
+                                val orderedChats = resolvedChats.filter { it.third?.isRunning == true } +
+                                    resolvedChats.filter { it.third?.isRunning != true }
+                                for ((chat, normCid, matched) in orderedChats) {
                                     val synId = "gxu_item::${proj.id}::${chat.convId}"
                                     syntheticChatTargets[synId] = SyntheticChatTarget(
                                         projectId = proj.id,
@@ -1908,12 +1913,22 @@ object NativeRobinHooks {
                                 }
                                 return@intercept hvudUnit
                             }
+                            val isDeleteAction = (ckpgArg as? Enum<*>)?.name == "DELETE" ||
+                                ckpgArg.toString().contains("DELETE")
+                            if (projectsActive && isDeleteAction) {
+                                mainHandler.post {
+                                    onRemoveThreadFromProject?.invoke(realId, cleanTitle)
+                                }
+                            }
                             if (rawE.startsWith("gxu_item::")) {
                                 val matched = syntheticChatTargets[rawE]?.matchedGtgl
                                     ?: knownThreadsByConvId[ProjectStoreState.normalizeConvId(realId)]?.gtgl
                                     ?: knownThreadsByTitle[cleanTitle.lowercase(Locale.US)]?.gtgl
                                 if (matched != null) {
                                     return@intercept chain.proceed(arrayOf(ckpgArg, matched))
+                                }
+                                if (isDeleteAction) {
+                                    return@intercept hvudUnit
                                 }
                             }
                         }
