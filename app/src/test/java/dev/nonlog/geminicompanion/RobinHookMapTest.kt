@@ -86,6 +86,12 @@ class RobinHookMapTest {
     fun detectThreadRunningRecognizesNativeThreadAndProtoStates() {
         assertTrue(
             RobinDexResolver.detectThreadRunning(
+                "ThreadContent(isSelected=true, conversation=..., isImported=false, conversationState=RUNNING, isOfflineScheduled=false, hasDraft=false)",
+                "",
+            ),
+        )
+        assertTrue(
+            RobinDexResolver.detectThreadRunning(
                 "ThreadContent(isSelected=true, thread=..., isInProgress=true, isPinned=false)",
                 "",
             ),

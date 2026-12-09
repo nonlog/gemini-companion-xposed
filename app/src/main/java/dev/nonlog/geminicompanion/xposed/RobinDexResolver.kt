@@ -83,6 +83,10 @@ data class RobinHookMap(
     val rawMentionsDataClass: String = "",
     val mentionsLoadedClass: String = "",
     val mentionsCacheClass: String = "",
+    // 7. Compose ListItemColors & Pill Tint Hook
+    val listItemColorsClass: String = "",
+    val listItemComposableClass: String = "",
+    val listItemComposableMethod: String = "",
 ) {
     fun toJsonString(): String = JSONObject().apply {
         put("schemaVersion", schemaVersion)
@@ -146,10 +150,14 @@ data class RobinHookMap(
         put("rawMentionsDataClass", rawMentionsDataClass)
         put("mentionsLoadedClass", mentionsLoadedClass)
         put("mentionsCacheClass", mentionsCacheClass)
+
+        put("listItemColorsClass", listItemColorsClass)
+        put("listItemComposableClass", listItemComposableClass)
+        put("listItemComposableMethod", listItemComposableMethod)
     }.toString()
 
     companion object {
-        const val SCHEMA_VERSION = 6
+        const val SCHEMA_VERSION = 7
 
         fun fromJsonString(raw: String): RobinHookMap? = runCatching {
             val o = JSONObject(raw)
@@ -210,6 +218,9 @@ data class RobinHookMap(
                 rawMentionsDataClass = o.optString("rawMentionsDataClass", ""),
                 mentionsLoadedClass = o.optString("mentionsLoadedClass", ""),
                 mentionsCacheClass = o.optString("mentionsCacheClass", ""),
+                listItemColorsClass = o.optString("listItemColorsClass", ""),
+                listItemComposableClass = o.optString("listItemComposableClass", ""),
+                listItemComposableMethod = o.optString("listItemComposableMethod", ""),
             )
         }.getOrNull()
     }
@@ -461,6 +472,7 @@ object RobinDexResolver {
                         "rawMentionsData" to listOf("RawMentionsData(mentions="),
                         "mentionsLoaded" to listOf("Loaded(rawData="),
                         "mentionsCache" to listOf("Ma-Robin-MentionsCache"),
+                        "listItemColors" to listOf("ListItemColors(backgroundColor="),
                     ),
                     StringMatchType.StartsWith,
                 )
@@ -834,6 +846,36 @@ object RobinDexResolver {
                 }
             }
 
+            // 7. Compose ListItemColors & Pill Tint Hook (Google Blue active/running oval pill)
+            val listItemColorsName = optSingle("listItemColors")
+            var listItemComposableClass = ""
+            var listItemComposableMethod = ""
+            if (listItemColorsName.isNotEmpty()) {
+                runCatching {
+                    val bncsCls = Class.forName(listItemColorsName, false, cl)
+                    val candidates = kit.findMethod {
+                        matcher {
+                            returnType("void")
+                            paramCount(11)
+                        }
+                    }
+                    for (cand in candidates) {
+                        val m = runCatching { cand.getMethodInstance(cl) }.getOrNull() ?: continue
+                        if (Modifier.isStatic(m.modifiers) &&
+                            m.parameterTypes[2] == Boolean::class.javaPrimitiveType &&
+                            m.parameterTypes[3] == java.lang.Boolean::class.java &&
+                            m.parameterTypes[4] == bncsCls
+                        ) {
+                            listItemComposableClass = cand.className
+                            listItemComposableMethod = cand.methodName
+                            break
+                        }
+                    }
+                }.onFailure { e ->
+                    logger(Log.WARN, "DexKit ListItemColors sub-resolve warning: ${e.message}", null)
+                }
+            }
+
             RobinHookMap(
                 fingerprint = fingerprint,
                 hostVersionName = hostVersionName,
@@ -889,6 +931,9 @@ object RobinDexResolver {
                 rawMentionsDataClass = rawMentionsDataName,
                 mentionsLoadedClass = mentionsLoadedName,
                 mentionsCacheClass = mentionsCacheName,
+                listItemColorsClass = listItemColorsName,
+                listItemComposableClass = listItemComposableClass,
+                listItemComposableMethod = listItemComposableMethod,
             )
         }
     }
@@ -897,7 +942,7 @@ object RobinDexResolver {
         """(?i)\b\w*(?:running|inProgress|in_progress|loading|generating|streaming|pending|busy|progress|activeTask|active_task)\w*\s*=\s*true\b""",
     )
     private val threadRunningEnumRegex = Regex(
-        """(?i)\b(?:status|state|taskState|generationState|executionState)\s*=\s*(?:RUNNING|IN_PROGRESS|LOADING|GENERATING|STREAMING|EXECUTING|WORKING|PENDING)\b""",
+        """(?i)\w*(?:status|state)\s*=\s*(?:RUNNING|IN_PROGRESS|LOADING|GENERATING|STREAMING|EXECUTING|WORKING|PENDING)\b""",
     )
     private val protoRunningBoolRegex = Regex(
         """(?i)\b(?:is_running|in_progress|is_in_progress|is_loading|is_generating|has_running_task|has_active_task|show_progress)\s*[:=]\s*true\b""",

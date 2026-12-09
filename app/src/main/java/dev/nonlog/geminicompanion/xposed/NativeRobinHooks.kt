@@ -202,6 +202,15 @@ object NativeRobinHooks {
     private val originalCkuyMap: MutableMap<Any, Any> = Collections.synchronizedMap(WeakHashMap())
     private val usageLimitsVmByActivity: MutableMap<Activity, Any> = Collections.synchronizedMap(WeakHashMap())
     private val hookedSectionToggleClasses: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val listItemTitleFieldCache = ConcurrentHashMap<Class<*>, Field>()
+
+    @Volatile
+    private var highlightedProjectLabels: Set<String> = emptySet()
+
+    private const val PROJECT_CHAT_INDENT = "\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0"
+    private const val COMPOSE_BLUE_PILL_DARK_LONG = 0xFF004A77L shl 32
+    private const val COMPOSE_BLUE_PILL_LIGHT_LONG = 0xFFD3E3FDL shl 32
+    private const val DELETE_BTN_WRAPPED_TAG = 0x47585544
 
     @Volatile
     private var latestUsageLimitsProvider: Any? = null
@@ -816,6 +825,7 @@ object NativeRobinHooks {
             val gtglClass = ckuwCtor.parameterTypes[1]
             val ckuwFieldA = ckuwClass.instanceFieldsOfType(Boolean::class.javaPrimitiveType).first()
             val ckuwFieldB = ckuwClass.instanceFieldsOfType(gtglClass).first()
+            val ckuwStateField = ckuwClass.instanceFieldsOfType(Int::class.javaPrimitiveType).firstOrNull()
 
             val ckurStringFields = ckurClass?.instanceFieldsOfType(String::class.java).orEmpty()
 
@@ -1077,6 +1087,7 @@ object NativeRobinHooks {
                         if (recentsHeader != null) {
                             @Suppress("UNCHECKED_CAST")
                             val recChildren = ckupChildrenField.get(recentsHeader) as? List<Any?> ?: emptyList()
+                            val seenNormIds = HashSet<String>(recChildren.size)
                             for (child in recChildren) {
                                 if (child != null && child.javaClass == ckuwClass) {
                                     val gtgl = ckuwFieldB.get(child) ?: continue
@@ -1087,12 +1098,18 @@ object NativeRobinHooks {
                                     else if (!rawE.contains(":")) observedThreadIdPrefix = ""
                                     val normId = ProjectStoreState.normalizeConvId(rawE)
                                     val selected = ckuwFieldA.getBoolean(child)
-                                    val isRunning = RobinDexResolver.detectThreadRunning(
+                                    val convState = ckuwStateField?.let {
+                                        runCatching { it.getInt(child) }.getOrDefault(7)
+                                    } ?: 7
+                                    val isRunning = convState == 2 || RobinDexResolver.detectThreadRunning(
                                         runCatching { child.toString() }.getOrDefault(""),
                                         runCatching { gtgl.toString() }.getOrDefault(""),
                                     )
                                     val kt = KnownThread(normId, rawE, title, gtgl, selected, isRunning, child)
-                                    if (normId.isNotEmpty()) knownThreadsByConvId[normId] = kt
+                                    if (normId.isNotEmpty()) {
+                                        seenNormIds.add(normId)
+                                        knownThreadsByConvId[normId] = kt
+                                    }
                                     if (title.isNotEmpty()) knownThreadsByTitle[title.lowercase(Locale.US)] = kt
                                     if (selected) {
                                         val prevId = activeConvId
@@ -1100,6 +1117,17 @@ object NativeRobinHooks {
                                         activeChatTitle = title
                                         if (normId.isNotEmpty() && normId != prevId) {
                                             mainHandler.post { onActiveThreadChanged?.invoke(normId, title) }
+                                        }
+                                    }
+                                }
+                            }
+                            if (seenNormIds.isNotEmpty()) {
+                                for ((cid, oldKt) in knownThreadsByConvId.entries) {
+                                    if (oldKt.isRunning && !seenNormIds.contains(cid)) {
+                                        val cleared = oldKt.copy(isRunning = false)
+                                        knownThreadsByConvId[cid] = cleared
+                                        if (oldKt.title.isNotEmpty()) {
+                                            knownThreadsByTitle[oldKt.title.lowercase(Locale.US)] = cleared
                                         }
                                     }
                                 }
@@ -1119,6 +1147,7 @@ object NativeRobinHooks {
 
                         val projectChildren = ArrayList<Any>()
                         projectChildren.add(buildQuickLink(newProjectEnum, foundNewChat ?: anyQuickLinkTemplate))
+                        val nextHighlightedLabels = HashSet<String>()
 
                         for (proj in projState.projects) {
                             val label = if (proj.items.isNotEmpty()) {
@@ -1135,6 +1164,10 @@ object NativeRobinHooks {
                                     ?: knownThreadsByTitle[chat.title.trim().lowercase(Locale.US)]
                                 matched?.isRunning == true
                             }
+                            val isProjHighlighted = isProjActive || isProjRunning
+                            if (isProjHighlighted) {
+                                nextHighlightedLabels.add(label)
+                            }
                             val gtakId = "gxu_proj_${proj.id}"
                             val iconSpec = ProjectIconCatalog.specFor(proj.icon, proj.iconId)
                             if (isComposePainterIconHookActive) {
@@ -1149,9 +1182,10 @@ object NativeRobinHooks {
                                 gtakId,
                                 label,
                                 proj.iconId.coerceIn(1, 19),
-                                hasUnread = isProjRunning,
+                                hasUnread = false,
                             )
-                            val folderItem = ckuvCtor.newInstance(isProjActive || isProjRunning, gtak, 7, false)
+                            val folderConvState = if (isProjRunning) 2 else 7
+                            val folderItem = ckuvCtor.newInstance(isProjHighlighted, gtak, folderConvState, false)
                             projectChildren.add(folderItem)
 
                             if (!proj.collapsed) {
@@ -1171,21 +1205,25 @@ object NativeRobinHooks {
                                         title = chat.title,
                                         matchedGtgl = matched?.gtgl,
                                     )
-                                    val synGtgl = buildGtgl(matched?.gtgl, synId, "\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0${chat.title}")
+                                    val synGtgl = buildGtgl(matched?.gtgl, synId, "$PROJECT_CHAT_INDENT${chat.title}")
                                     val isChatSelected = matched?.isSelected == true ||
                                         (normCid.isNotEmpty() && normCid == activeConvId)
+                                    val isChatRunning = matched?.isRunning == true
+                                    val isChatHighlighted = isChatSelected || isChatRunning
+                                    val chatConvState = if (isChatRunning) 2 else 7
                                     val synThreadItem = matched?.nativeThreadItem?.let { nativeItem ->
                                         runCatching {
                                             shallowClone(nativeItem).also { cloned ->
-                                                ckuwFieldA.setBoolean(cloned, isChatSelected)
+                                                ckuwFieldA.setBoolean(cloned, isChatHighlighted)
                                                 ckuwFieldB.set(cloned, synGtgl)
                                             }
                                         }.getOrNull()
-                                    } ?: ckuwCtor.newInstance(isChatSelected, synGtgl, false, 7, false, false)
+                                    } ?: ckuwCtor.newInstance(isChatHighlighted, synGtgl, false, chatConvState, false, false)
                                     projectChildren.add(synThreadItem)
                                 }
                             }
                         }
+                        highlightedProjectLabels = nextHighlightedLabels
 
                         val anySectionTemplate = bodyList.firstOrNull { it != null && it.javaClass == ckupClass }
                         val resolvedProjectsTitleResId = resolveResId(
@@ -1638,6 +1676,88 @@ object NativeRobinHooks {
                 }
             }
 
+            if (map.listItemColorsClass.isNotEmpty() &&
+                map.listItemComposableClass.isNotEmpty() &&
+                map.listItemComposableMethod.isNotEmpty()
+            ) {
+                runCatching {
+                    val bncsClass = Class.forName(map.listItemColorsClass, false, cl)
+                    val bndoClass = Class.forName(map.listItemComposableClass, false, cl)
+                    val bndoMethod = bndoClass.declaredMethods.first { m ->
+                        Modifier.isStatic(m.modifiers) &&
+                            m.name == map.listItemComposableMethod &&
+                            m.parameterCount == 11 &&
+                            m.parameterTypes[2] == Boolean::class.javaPrimitiveType &&
+                            m.parameterTypes[3] == java.lang.Boolean::class.java &&
+                            m.parameterTypes[4] == bncsClass
+                    }.apply { isAccessible = true }
+
+                    val bncsCopySelectedBgMethod = bncsClass.declaredMethods.firstOrNull { m ->
+                        Modifier.isStatic(m.modifiers) &&
+                            m.parameterCount == 3 &&
+                            m.parameterTypes[0] == bncsClass &&
+                            m.parameterTypes[1] == Long::class.javaPrimitiveType &&
+                            m.parameterTypes[2] == Int::class.javaPrimitiveType &&
+                            m.returnType == bncsClass
+                    }?.apply { isAccessible = true }
+
+                    val bncsSelectedBgField = bncsClass.declaredFields
+                        .filter { !Modifier.isStatic(it.modifiers) && it.type == Long::class.javaPrimitiveType }
+                        .onEach { it.isAccessible = true }
+                        .getOrNull(4)
+
+                    module.hook(bndoMethod)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            val selected = chain.getArg(3) as? java.lang.Boolean
+                            if (selected != java.lang.Boolean.TRUE) {
+                                return@intercept chain.proceed()
+                            }
+                            val bncsArg = chain.getArg(4) ?: return@intercept chain.proceed()
+                            val itemData = chain.getArg(0) ?: return@intercept chain.proceed()
+                            val titleField = listItemTitleFieldCache.getOrPut(itemData.javaClass) {
+                                itemData.javaClass.declaredFields.first {
+                                    !Modifier.isStatic(it.modifiers) && it.type == String::class.java
+                                }.apply { isAccessible = true }
+                            }
+                            val title = (runCatching { titleField.get(itemData) as? String }.getOrNull()).orEmpty()
+                            val isOurHighlightedRow = title.startsWith(PROJECT_CHAT_INDENT) ||
+                                highlightedProjectLabels.contains(title)
+                            if (!isOurHighlightedRow) {
+                                return@intercept chain.proceed()
+                            }
+                            val isDark = ((appContext?.resources?.configuration?.uiMode
+                                ?: android.content.res.Configuration.UI_MODE_NIGHT_YES) and
+                                android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                                android.content.res.Configuration.UI_MODE_NIGHT_YES
+                            val pillColorLong = if (isDark) COMPOSE_BLUE_PILL_DARK_LONG else COMPOSE_BLUE_PILL_LIGHT_LONG
+                            val tintedBncs = runCatching {
+                                if (bncsCopySelectedBgMethod != null) {
+                                    bncsCopySelectedBgMethod.invoke(null, bncsArg, pillColorLong, 8175)
+                                } else if (bncsSelectedBgField != null) {
+                                    shallowClone(bncsArg).also { cloned ->
+                                        bncsSelectedBgField.setLong(cloned, pillColorLong)
+                                    }
+                                } else {
+                                    null
+                                }
+                            }.getOrNull() ?: return@intercept chain.proceed()
+
+                            val newArgs = Array(11) { idx ->
+                                when (idx) {
+                                    4 -> tintedBncs
+                                    10 -> ((chain.getArg(10) as? Int) ?: 0) and 16.inv()
+                                    else -> chain.getArg(idx)
+                                }
+                            }
+                            chain.proceed(newArgs)
+                        }
+                    xlog(Log.INFO, "Installed ${bndoClass.name}.${bndoMethod.name} Google Blue oval pill hook")
+                }.onFailure { t ->
+                    xlog(Log.WARN, "Google Blue oval pill hook skipped: ${t.message}")
+                }
+            }
+
             sideNavInstalled.set(true)
             isSideNavHookActive = true
             xlog(Log.INFO, "Installed native Compose SideNav Projects hooks successfully (${ckwyClass.name}.${gMethod.name})")
@@ -2022,6 +2142,12 @@ object NativeRobinHooks {
                     "assistant_robin_threads_actions_remove_thread_from_project_button",
                     "assistant_robin_threads_actions_remove_from_project_button",
                 )
+                val deleteBtnId = resolveResId(
+                    ctx,
+                    "id",
+                    "assistant_robin_threads_actions_delete_button",
+                    "assistant_robin_threads_actions_delete_thread_button",
+                )
                 val folderIconRes = resolveResId(
                     ctx,
                     "drawable",
@@ -2066,6 +2192,42 @@ object NativeRobinHooks {
                             }
                         } else if (pair.first.replaceNotebooks) {
                             removeBtn.visibility = View.GONE
+                        }
+                    }
+                }
+
+                if (assigned != null && deleteBtnId != 0) {
+                    rootView.findViewById<android.widget.Button>(deleteBtnId)?.let { deleteBtn ->
+                        val normId = ProjectStoreState.normalizeConvId(rawId)
+                        val isKnownInRecents =
+                            (normId.isNotEmpty() && knownThreadsByConvId.containsKey(normId)) ||
+                                (title.isNotEmpty() && knownThreadsByTitle.containsKey(title.lowercase(Locale.US)))
+                        if (!isKnownInRecents) {
+                            // Ghost conversation already deleted on server: enable button & remove from local Project store
+                            deleteBtn.visibility = View.VISIBLE
+                            deleteBtn.isEnabled = true
+                            deleteBtn.setOnClickListener {
+                                runCatching { ckppDismiss.invoke(frag) }
+                                mainHandler.post {
+                                    onRemoveThreadFromProject?.invoke(rawId, title)
+                                }
+                            }
+                        } else if (deleteBtn.getTag(DELETE_BTN_WRAPPED_TAG) != true) {
+                            val origListener = runCatching {
+                                val getLi = View::class.java.getDeclaredMethod("getListenerInfo").apply { isAccessible = true }
+                                val li = getLi.invoke(deleteBtn)
+                                val f = li?.javaClass?.getDeclaredField("mOnClickListener")?.apply { isAccessible = true }
+                                f?.get(li) as? View.OnClickListener
+                            }.getOrNull()
+                            if (origListener != null) {
+                                deleteBtn.setTag(DELETE_BTN_WRAPPED_TAG, true)
+                                deleteBtn.setOnClickListener { v ->
+                                    mainHandler.post {
+                                        onRemoveThreadFromProject?.invoke(rawId, title)
+                                    }
+                                    origListener.onClick(v)
+                                }
+                            }
                         }
                     }
                 }

@@ -556,28 +556,32 @@ class SidebarProjectsOverlay(
 
     private fun showAddChatsSheet(proj: ProjectFolder) {
         val candidateMap = LinkedHashMap<String, Pair<String?, String>>()
+        fun keyFor(cid: String?, title: String): String {
+            val norm = ProjectStoreState.normalizeConvId(cid)
+            return if (norm.isNotEmpty()) "id:$norm" else "title:${title.trim().lowercase(Locale.US)}"
+        }
         for (existingItem in proj.items) {
-            if (existingItem.title.isNotBlank()) {
-                candidateMap.putIfAbsent(
-                    existingItem.title.lowercase(Locale.US),
-                    existingItem.convId.ifBlank { null } to existingItem.title,
-                )
+            if (existingItem.title.isNotBlank() || existingItem.convId.isNotBlank()) {
+                val cid = existingItem.convId.ifBlank { null }
+                candidateMap.putIfAbsent(keyFor(cid, existingItem.title), cid to existingItem.title)
             }
         }
         for (kt in NativeRobinHooks.getRecentThreadsList()) {
             if (kt.title.isNotBlank()) {
-                candidateMap.putIfAbsent(kt.title.lowercase(Locale.US), kt.normConvId.ifBlank { null } to kt.title)
+                val cid = kt.normConvId.ifBlank { null }
+                candidateMap.putIfAbsent(keyFor(cid, kt.title), cid to kt.title)
             }
         }
         if (latestCurrentChatTitle.isNotBlank()) {
-            candidateMap.putIfAbsent(
-                latestCurrentChatTitle.lowercase(Locale.US),
-                latestCurrentConvId.ifBlank { null } to latestCurrentChatTitle,
-            )
+            val cid = latestCurrentConvId.ifBlank { null }
+            candidateMap.putIfAbsent(keyFor(cid, latestCurrentChatTitle), cid to latestCurrentChatTitle)
         }
         for (t in latestSidebarTitles) {
             if (t.isNotBlank()) {
-                candidateMap.putIfAbsent(t.lowercase(Locale.US), null to t)
+                val alreadyByTitle = candidateMap.values.any { it.second.equals(t, ignoreCase = true) }
+                if (!alreadyByTitle) {
+                    candidateMap.putIfAbsent(keyFor(null, t), null to t)
+                }
             }
         }
 
@@ -586,19 +590,27 @@ class SidebarProjectsOverlay(
             return
         }
 
-        val entries = candidateMap.values.toList()
-        val selectedKeys = HashSet<String>(proj.items.map { it.title.lowercase(Locale.US) })
-        val selectedIds = HashSet<String>(proj.items.map { ProjectStoreState.normalizeConvId(it.convId) }.filter { it.isNotEmpty() })
+        val entries = candidateMap.entries.toList()
+        val selectedEntryKeys = HashSet<String>()
+        for ((entryKey, pair) in entries) {
+            val (cid, title) = pair
+            val normCid = ProjectStoreState.normalizeConvId(cid)
+            val inProj = if (normCid.isNotEmpty()) {
+                proj.items.any { ProjectStoreState.normalizeConvId(it.convId) == normCid }
+            } else {
+                proj.items.any { it.title.equals(title, ignoreCase = true) }
+            }
+            if (inProj) selectedEntryKeys.add(entryKey)
+        }
 
         GeminiSheetHelper.showBottomSheet(
             activity,
             title = "Manage chats · ${proj.name}",
             edgeToEdgeList = true,
         ) { sheet, body, p ->
-            for ((cid, title) in entries) {
-                val key = title.lowercase(Locale.US)
-                val normCid = ProjectStoreState.normalizeConvId(cid)
-                val initiallyChecked = selectedKeys.contains(key) || (normCid.isNotEmpty() && selectedIds.contains(normCid))
+            for ((entryKey, pair) in entries) {
+                val (_, title) = pair
+                val initiallyChecked = selectedEntryKeys.contains(entryKey)
                 val row = GeminiSheetHelper.makeCheckableSheetRow(
                     activity = activity,
                     label = title,
@@ -608,11 +620,9 @@ class SidebarProjectsOverlay(
                     initiallyChecked = initiallyChecked,
                 ) { nowChecked ->
                     if (nowChecked) {
-                        selectedKeys.add(key)
-                        if (normCid.isNotEmpty()) selectedIds.add(normCid)
+                        selectedEntryKeys.add(entryKey)
                     } else {
-                        selectedKeys.remove(key)
-                        if (normCid.isNotEmpty()) selectedIds.remove(normCid)
+                        selectedEntryKeys.remove(entryKey)
                     }
                 }
                 body.addView(row)
@@ -622,18 +632,25 @@ class SidebarProjectsOverlay(
             }
             val saveBtn = GeminiSheetHelper.makePillButton(activity, "Save", p, primary = true) {
                 var state = CompanionBridge.loadProjects(activity)
-                for ((cid, title) in entries) {
-                    val key = title.lowercase(Locale.US)
+                for ((entryKey, pair) in entries) {
+                    val (cid, title) = pair
                     val normCid = ProjectStoreState.normalizeConvId(cid)
-                    val wantSelected = selectedKeys.contains(key) || (normCid.isNotEmpty() && selectedIds.contains(normCid))
-                    val wasInProj = proj.items.any {
-                        it.title.equals(title, ignoreCase = true) ||
-                            (normCid.isNotEmpty() && ProjectStoreState.normalizeConvId(it.convId) == normCid)
+                    val wantSelected = selectedEntryKeys.contains(entryKey)
+                    val wasInProj = if (normCid.isNotEmpty()) {
+                        proj.items.any { ProjectStoreState.normalizeConvId(it.convId) == normCid }
+                    } else {
+                        proj.items.any { it.title.equals(title, ignoreCase = true) }
                     }
                     if (wantSelected) {
-                        state = state.assignChat(proj.id, cid, title)
+                        if (!wasInProj) {
+                            state = state.assignChat(proj.id, cid, title)
+                        }
                     } else if (wasInProj) {
-                        state = state.removeChat(cid, title)
+                        state = if (normCid.isNotEmpty()) {
+                            state.removeChat(convId = normCid, title = null)
+                        } else {
+                            state.removeChat(convId = null, title = title)
+                        }
                     }
                 }
                 CompanionBridge.saveProjects(activity, state)
