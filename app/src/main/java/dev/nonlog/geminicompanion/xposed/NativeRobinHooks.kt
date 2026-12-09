@@ -656,6 +656,16 @@ object NativeRobinHooks {
     }
 
     private fun installSideNavHooks(module: XposedModule, cl: ClassLoader, map: RobinHookMap) {
+        if (map.sideNavComposeClass.isEmpty() || map.screenArgsClass.isEmpty() ||
+            map.uiStateClass.isEmpty() || map.sectionHeaderClass.isEmpty() ||
+            map.quickLinkClass.isEmpty() || map.quickLinkEnumClass.isEmpty() ||
+            map.folderItemClass.isEmpty() || map.threadItemClass.isEmpty() ||
+            map.sideNavHandlerClass.isEmpty() || map.longClickLambdaClass.isEmpty() ||
+            map.kotlinUnitClass.isEmpty()
+        ) {
+            xlog(Log.WARN, "SideNav hooks skipped: incomplete DexKit symbol map")
+            return
+        }
         runCatching {
             val ckwyClass = Class.forName(map.sideNavComposeClass, false, cl)
             val ckvqClass = Class.forName(map.screenArgsClass, false, cl)
@@ -1930,6 +1940,7 @@ object NativeRobinHooks {
             map.thinkingUiModelClass.isEmpty() || map.thinkingOptionClass.isEmpty() ||
             map.thinkingSelectCoroutineClass.isEmpty() || map.coroutinesLaunchClass.isEmpty()
         ) {
+            xlog(Log.WARN, "Native Auto High hook skipped: incomplete DexKit map")
             return
         }
         runCatching {
@@ -2234,11 +2245,21 @@ object NativeRobinHooks {
                 runCatching { Class.forName(it, false, cl) }.getOrNull()
             }
 
-            val selectMethod = coordClass.getDeclaredMethod(
-                map.mentionCoordinatorSelectMethod,
-                mentionDataClass,
-                attachmentTypeClass,
-            ).apply { isAccessible = true }
+            val selectMethod = (
+                runCatching {
+                    coordClass.getDeclaredMethod(
+                        map.mentionCoordinatorSelectMethod,
+                        mentionDataClass,
+                        attachmentTypeClass,
+                        Int::class.javaPrimitiveType,
+                    )
+                }.getOrNull()
+                    ?: coordClass.getDeclaredMethod(
+                        map.mentionCoordinatorSelectMethod,
+                        mentionDataClass,
+                        attachmentTypeClass,
+                    )
+                ).apply { isAccessible = true }
 
             val getVmMethod = coordClass.getDeclaredMethod(map.mentionCoordinatorGetVmMethod)
                 .apply { isAccessible = true }
@@ -2252,7 +2273,7 @@ object NativeRobinHooks {
             val controllerField = coordClass.declaredFields.first { f ->
                 !Modifier.isStatic(f.modifiers) &&
                     f.type.declaredMethods.any { m ->
-                        m.parameterCount == 2 &&
+                        (m.parameterCount == 2 || (m.parameterCount == 3 && m.parameterTypes[2] == Int::class.javaPrimitiveType)) &&
                             m.parameterTypes[0] == mentionDataClass &&
                             m.parameterTypes[1] == attachmentTypeClass
                     }
@@ -2902,7 +2923,11 @@ object NativeRobinHooks {
                     }
                     triggerPosField.setInt(watcher, safeSlot)
                     tagSymbolField.set(watcher, bridge.tagSymbolAt)
-                    bridge.selectMethod.invoke(coord, mentionItem, attachmentType)
+                    if (bridge.selectMethod.parameterCount == 3) {
+                        bridge.selectMethod.invoke(coord, mentionItem, attachmentType, 1)
+                    } else {
+                        bridge.selectMethod.invoke(coord, mentionItem, attachmentType)
+                    }
                     val spansAfter = editable.getSpans(0, editable.length, bridge.taggedMentionClass).size
                     spansAfter > spansBefore || norm in getAttachedMentionNames(editText)
                 }.onFailure { t ->

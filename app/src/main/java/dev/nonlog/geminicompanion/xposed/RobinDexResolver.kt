@@ -147,7 +147,7 @@ data class RobinHookMap(
     }.toString()
 
     companion object {
-        const val SCHEMA_VERSION = 2
+        const val SCHEMA_VERSION = 4
 
         fun fromJsonString(raw: String): RobinHookMap? = runCatching {
             val o = JSONObject(raw)
@@ -157,20 +157,20 @@ data class RobinHookMap(
                 fingerprint = o.getString("fingerprint"),
                 hostVersionName = o.optString("hostVersionName", ""),
                 hostVersionCode = o.optLong("hostVersionCode", 0L),
-                sideNavComposeClass = o.getString("sideNavComposeClass"),
-                screenArgsClass = o.getString("screenArgsClass"),
-                uiStateClass = o.getString("uiStateClass"),
-                sectionHeaderClass = o.getString("sectionHeaderClass"),
-                quickLinkClass = o.getString("quickLinkClass"),
-                quickLinkEnumClass = o.getString("quickLinkEnumClass"),
-                folderItemClass = o.getString("folderItemClass"),
-                threadItemClass = o.getString("threadItemClass"),
+                sideNavComposeClass = o.optString("sideNavComposeClass", ""),
+                screenArgsClass = o.optString("screenArgsClass", ""),
+                uiStateClass = o.optString("uiStateClass", ""),
+                sectionHeaderClass = o.optString("sectionHeaderClass", ""),
+                quickLinkClass = o.optString("quickLinkClass", ""),
+                quickLinkEnumClass = o.optString("quickLinkEnumClass", ""),
+                folderItemClass = o.optString("folderItemClass", ""),
+                threadItemClass = o.optString("threadItemClass", ""),
                 spacerItemClass = o.optString("spacerItemClass", ""),
                 settingsItemClass = o.optString("settingsItemClass", ""),
                 quickLinkClickClass = o.optString("quickLinkClickClass", ""),
-                sideNavHandlerClass = o.getString("sideNavHandlerClass"),
-                longClickLambdaClass = o.getString("longClickLambdaClass"),
-                kotlinUnitClass = o.getString("kotlinUnitClass"),
+                sideNavHandlerClass = o.optString("sideNavHandlerClass", ""),
+                longClickLambdaClass = o.optString("longClickLambdaClass", ""),
+                kotlinUnitClass = o.optString("kotlinUnitClass", ""),
                 mutableStateClass = o.optString("mutableStateClass", ""),
                 structuralPolicyClass = o.optString("structuralPolicyClass", ""),
                 painterIconClass = o.optString("painterIconClass", ""),
@@ -432,10 +432,7 @@ object RobinDexResolver {
                         "spacerItem" to listOf("SpacerNavItem("),
                         "settingsItem" to listOf("Settings(isSelected=", ", displayName="),
                         "quickLinkClick" to listOf("ThreadsIa: quick link click", "Unhandled quick link type: %s"),
-                        "sideNavHandler" to listOf(
-                            "SIDE_NAV_NEW_SUPERPROJECT_BOTTOM_SHEET",
-                            "SIDE_NAV_THREADS_ACTIONS_BOTTOM_SHEET",
-                        ),
+                        "sideNavHandler" to listOf("SIDE_NAV_THREADS_ACTIONS_BOTTOM_SHEET"),
                         "longClickLambda" to listOf("SideNavActionHandlerV3#handleContentItemLongClick"),
                         "kotlinUnit" to listOf("kotlin.Unit"),
                         "mutableState" to listOf("MutableState(value=", ")@"),
@@ -466,25 +463,40 @@ object RobinDexResolver {
                 )
             }
 
-            fun reqSingle(key: String): String =
-                batch[key]?.firstOrNull()?.name ?: error("DexKit failed to locate required class '$key'")
-
             fun optSingle(key: String): String =
                 batch[key]?.firstOrNull()?.name.orEmpty()
 
-            val sideNavComposeName = reqSingle("sideNavCompose")
-            val screenArgsName = reqSingle("screenArgs")
-            val uiStateName = reqSingle("uiState")
-            val sectionHeaderName = reqSingle("sectionHeader")
-            val quickLinkName = reqSingle("quickLink")
-            val quickLinkEnumName = reqSingle("quickLinkEnum")
-            val folderItemName = reqSingle("folderItem")
-            val threadItemName = reqSingle("threadItem")
+            fun warnSingle(key: String): String {
+                val hit = batch[key]?.firstOrNull()?.name.orEmpty()
+                if (hit.isEmpty()) {
+                    logger(Log.WARN, "DexKit did not find '$key' — degrading that hook gracefully", null)
+                }
+                return hit
+            }
+
+            val sideNavComposeName = warnSingle("sideNavCompose")
+            val screenArgsName = warnSingle("screenArgs")
+            val uiStateName = warnSingle("uiState")
+            val sectionHeaderName = warnSingle("sectionHeader")
+            val quickLinkName = warnSingle("quickLink")
+            val quickLinkEnumName = warnSingle("quickLinkEnum")
+            val folderItemName = warnSingle("folderItem")
+            val threadItemName = warnSingle("threadItem")
             val spacerItemName = optSingle("spacerItem")
             val settingsItemName = optSingle("settingsItem")
             val quickLinkClickName = optSingle("quickLinkClick")
-            val sideNavHandlerName = reqSingle("sideNavHandler")
-            val longClickLambdaName = reqSingle("longClickLambda")
+            val sideNavHandlerName = batch["sideNavHandler"].orEmpty().firstOrNull { cd ->
+                runCatching {
+                    val c = Class.forName(cd.name, false, cl)
+                    c.declaredMethods.any { m ->
+                        !Modifier.isStatic(m.modifiers) &&
+                            m.parameterCount == 2 &&
+                            m.parameterTypes[1] == Boolean::class.javaPrimitiveType &&
+                            m.returnType == Void.TYPE
+                    }
+                }.getOrDefault(false)
+            }?.name ?: warnSingle("sideNavHandler")
+            val longClickLambdaName = warnSingle("longClickLambda")
 
             // Resolve kotlin.Unit strictly: static self-typed singleton field
             val kotlinUnitName = batch["kotlinUnit"].orEmpty().firstOrNull { cd ->
@@ -494,15 +506,18 @@ object RobinDexResolver {
                         Modifier.isStatic(c.declaredFields[0].modifiers) &&
                         c.declaredFields[0].type == c
                 }.getOrDefault(false)
-            }?.name ?: run {
-                val snc = Class.forName(sideNavComposeName, false, cl)
-                snc.declaredMethods.map { it.returnType }.first { rt ->
-                    rt != Void.TYPE &&
-                        rt.declaredFields.size == 1 &&
-                        Modifier.isStatic(rt.declaredFields[0].modifiers) &&
-                        rt.declaredFields[0].type == rt
-                }.name
-            }
+            }?.name ?: runCatching {
+                if (sideNavComposeName.isEmpty()) ""
+                else {
+                    val snc = Class.forName(sideNavComposeName, false, cl)
+                    snc.declaredMethods.map { it.returnType }.first { rt ->
+                        rt != Void.TYPE &&
+                            rt.declaredFields.size == 1 &&
+                            Modifier.isStatic(rt.declaredFields[0].modifiers) &&
+                            rt.declaredFields[0].type == rt
+                    }.name
+                }
+            }.getOrDefault("")
 
             val mutableStateName = optSingle("mutableState")
             val structuralPolicyName = optSingle("structuralPolicy")
@@ -548,7 +563,7 @@ object RobinDexResolver {
                 }
             }
 
-            val folderRowLambdaName = runCatching {
+            val folderRowLambdaName = if (folderItemName.isEmpty()) "" else runCatching {
                 kit.findClass {
                     matcher {
                         addMethod {
@@ -637,18 +652,37 @@ object RobinDexResolver {
                     val scopeTypeName = vmCtor.parameterTypes[1].name
                     val dispTypeName = vmCtor.parameterTypes[2].name
 
-                    val caller = kit.findMethod {
+                    val callers = kit.findMethod {
                         matcher {
                             addInvoke {
                                 declaredClass(thinkingSelectCoroutineName)
                                 name("<init>")
                             }
                         }
-                    }.firstOrNull()
-                    val launchM = caller?.invokes?.firstOrNull { inv ->
-                        inv.paramTypeNames.size == 5 &&
-                            inv.paramTypeNames[0] == scopeTypeName &&
-                            inv.paramTypeNames[1] == dispTypeName
+                    }
+                    var launchM = callers
+                        .filter { it.className != thinkingSelectCoroutineName }
+                        .asSequence()
+                        .flatMap { it.invokes.asSequence() }
+                        .firstOrNull { inv ->
+                            inv.paramTypeNames.size == 5 &&
+                                inv.paramTypeNames[0] == scopeTypeName &&
+                                inv.paramTypeNames[1] == dispTypeName
+                        }
+                    if (launchM == null) {
+                        val vmMethods = kit.findMethod {
+                            matcher {
+                                declaredClass(MODE_SELECTOR_VM_CLASS)
+                            }
+                        }
+                        launchM = vmMethods
+                            .asSequence()
+                            .flatMap { it.invokes.asSequence() }
+                            .firstOrNull { inv ->
+                                inv.paramTypeNames.size == 5 &&
+                                    inv.paramTypeNames[0] == scopeTypeName &&
+                                    inv.paramTypeNames[1] == dispTypeName
+                            }
                     }
                     if (launchM != null) {
                         coroutinesLaunchClass = launchM.className
@@ -731,11 +765,23 @@ object RobinDexResolver {
             if (mentionDataName.isNotEmpty()) {
                 runCatching {
                     val vmCls = Class.forName(INPUT_MENTIONS_VM_CLASS, false, cl)
-                    val selectCandidates = kit.findMethod {
-                        matcher {
-                            returnType("void")
-                            paramTypes(mentionDataName, MENTION_ATTACHMENT_TYPE_CLASS)
-                        }
+                    val selectCandidates = buildList {
+                        addAll(
+                            kit.findMethod {
+                                matcher {
+                                    returnType("void")
+                                    paramTypes(mentionDataName, MENTION_ATTACHMENT_TYPE_CLASS)
+                                }
+                            },
+                        )
+                        addAll(
+                            kit.findMethod {
+                                matcher {
+                                    returnType("void")
+                                    paramTypes(mentionDataName, MENTION_ATTACHMENT_TYPE_CLASS, "int")
+                                }
+                            },
+                        )
                     }
                     for (cand in selectCandidates) {
                         val cls = runCatching { Class.forName(cand.className, false, cl) }.getOrNull() ?: continue
