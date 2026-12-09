@@ -11,6 +11,7 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.widget.EditText
 import dev.nonlog.geminicompanion.model.CompanionSettings
 import dev.nonlog.geminicompanion.storage.CompanionBridge
 import dev.nonlog.geminicompanion.storage.CompanionProvider
@@ -48,7 +49,8 @@ class GeminiOverlayController(
     private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
         val d = activePreDrawDrawer
         if (!destroyed && d != null && settings.enabled) {
-            if (d.visibility == View.VISIBLE) {
+            val drawerShowing = d.visibility == View.VISIBLE && d.childCount > 0 && d.alpha > 0.01f && (d.width <= 0 || d.translationX > -(d.width * 0.95f))
+            if (drawerShowing) {
                 if (lastDrawerOpen != true && !syncPending) {
                     scheduleSync(delayMs = 16L)
                 }
@@ -73,9 +75,10 @@ class GeminiOverlayController(
         // CRITICAL: While the sidebar is closed and native ViewModel hooks are active, do ZERO
         // layout-driven sync or AccessibilityNodeProvider polling so Compose BasicTextField
         // and Gboard IME focus are never disturbed during typing!
-        if (d != null && d.visibility != View.VISIBLE && lastDrawerOpen == false &&
+        val typingInComposer = activity.currentFocus is EditText && lastDrawerOpen != true
+        val drawerClosedFastPath = d != null && (d.visibility != View.VISIBLE || (d.width > 0 && d.translationX <= -(d.width * 0.95f))) && lastDrawerOpen == false &&
             NativeRobinHooks.isQuotaHookActive && NativeRobinHooks.isAutoHighHookActive
-        ) {
+        if (typingInComposer || drawerClosedFastPath) {
             val decor = activity.window?.decorView
             if (settings.enabled && settings.quickMentionEnabled && !quickMentionOverlay.isAttachedToLiveActionBar(decor)) {
                 mainHandler.post {

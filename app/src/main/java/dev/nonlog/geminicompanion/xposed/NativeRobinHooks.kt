@@ -3064,10 +3064,22 @@ object NativeRobinHooks {
                 }
             }
 
-            // Move caret cleanly to the end of the prompt
+            // Move caret cleanly to the end of the prompt and keep blinking cursor visible
             runCatching {
                 val len = editText.text?.length ?: 0
+                editText.isCursorVisible = true
                 editText.setSelection(len)
+                if (!editText.hasFocus() && editText.isShown) editText.requestFocus()
+            }
+            editText.post {
+                runCatching {
+                    if (editText.isAttachedToWindow && editText.isShown) {
+                        editText.isCursorVisible = true
+                        val curLen = editText.text?.length ?: 0
+                        val pos = editText.selectionEnd.coerceIn(0, curLen)
+                        editText.setSelection(pos)
+                    }
+                }
             }
             xlog(
                 Log.INFO,

@@ -75,9 +75,15 @@ class QuickMentionOverlay(
         val bar = findComposerActionBar(decorView) ?: return false
         val btn = findTaggedButton(bar) ?: return false
         if (!btn.isAttachedToWindow || btn.visibility != View.VISIBLE) return false
-        if (buttonRef?.get() !== btn) return false
+        if (buttonRef?.get() !== btn) {
+            buttonRef = WeakReference(btn)
+            iconViewRef = WeakReference(btn.getChildAt(0) as? ImageView)
+            lastActionBarRef = WeakReference(bar)
+        }
         val plus = findPlusButton(bar)
-        if (plus != null && plusHostRef?.get() !== plus) return false
+        if (plus != null && plusHostRef?.get() !== plus) {
+            plusHostRef = WeakReference(plus)
+        }
         if (activity.window?.callback !is PlusLongPressWindowCallback) return false
         return true
     }
@@ -130,9 +136,21 @@ class QuickMentionOverlay(
             gravity = Gravity.CENTER_VERTICAL
             marginEnd = 0
         }
+        val focusedEdit = activity.currentFocus as? EditText
         runCatching {
             bar.addView(btn, insertIndex.coerceIn(0, bar.childCount), lp)
             trackMountedBar(bar)
+            if (focusedEdit != null && focusedEdit.isAttachedToWindow) {
+                focusedEdit.isCursorVisible = true
+                focusedEdit.post {
+                    runCatching {
+                        if (focusedEdit.isAttachedToWindow && focusedEdit.isShown) {
+                            focusedEdit.isCursorVisible = true
+                            if (!focusedEdit.hasFocus()) focusedEdit.requestFocus()
+                        }
+                    }
+                }
+            }
         }.onFailure { t ->
             Log.w(TAG, "Failed to mount QuickMention button: ${t.message}")
         }

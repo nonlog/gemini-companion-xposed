@@ -90,8 +90,9 @@ class QuotaCardOverlay(
             centerTextColor: Int,
         ) {
             innerFillPaint.color = innerFillColor
-            outerTrackPaint.color = outerTrackColor
-            innerTrackPaint.color = innerTrackColor
+            val hasLive = outerPct != null || innerPct != null
+            outerTrackPaint.color = if (hasLive) outerTrackColor else Color.argb((Color.alpha(outerTrackColor) * 0.65f).toInt(), Color.red(outerTrackColor), Color.green(outerTrackColor), Color.blue(outerTrackColor))
+            innerTrackPaint.color = if (hasLive) innerTrackColor else Color.argb((Color.alpha(innerTrackColor) * 0.65f).toInt(), Color.red(innerTrackColor), Color.green(innerTrackColor), Color.blue(innerTrackColor))
             outerArcPaint.color = outerColor
             innerArcPaint.color = innerColor
             centerTextPaint.color = centerTextColor
@@ -131,8 +132,7 @@ class QuotaCardOverlay(
                 canvas.drawCircle(cx, cy, outerR, innerFillPaint)
             }
 
-            outerTrackPaint.alpha = if (hasData) 255 else 160
-            innerTrackPaint.alpha = if (hasData) 255 else 160
+            // Preserve explicit track alpha/colors from update()
             canvas.drawCircle(cx, cy, outerR, outerTrackPaint)
             canvas.drawCircle(cx, cy, innerR, innerTrackPaint)
 
@@ -453,8 +453,8 @@ class QuotaCardOverlay(
             lastRenderedDark = dark
         }
 
-        val outerTrackColor = Color.parseColor(if (dark) "#3DFFFFFF" else "#241F1F1F")
-        val innerTrackColor = Color.parseColor(if (dark) "#26FFFFFF" else "#181F1F1F")
+        val outerTrackColor = Color.parseColor(if (dark) "#35373A" else "#DCE1E8")
+        val innerTrackColor = Color.parseColor(if (dark) "#2A2C2E" else "#E6EAF0")
         val innerFillColor = Color.parseColor(if (dark) "#1C1C1C" else "#FFFFFF")
         val centerTextColor = Color.parseColor(if (dark) "#E8EAED" else "#1F1F1F")
         val fiveHour = snap?.fiveHour

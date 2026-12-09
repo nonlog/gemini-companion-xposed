@@ -30,6 +30,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import java.lang.ref.WeakReference
 
 /**
  * Pixel-exact replica of Google Gemini Android's native Lumi ModalBottomSheet (`ckzz` / `bmgw`):
@@ -142,6 +143,15 @@ object GeminiSheetHelper {
         var dismissed = false
         var scrollRef: ScrollView? = null
         var backCallback: Any? = null
+        val prevFocusedEdit = WeakReference(activity.currentFocus as? EditText)
+        fun hasEditTextChild(vg: ViewGroup): Boolean {
+            for (i in 0 until vg.childCount) {
+                val c = vg.getChildAt(i)
+                if (c is EditText) return true
+                if (c is ViewGroup && hasEditTextChild(c)) return true
+            }
+            return false
+        }
 
         val scrimView = View(activity).apply {
             setBackgroundColor(Color.BLACK)
@@ -163,13 +173,24 @@ object GeminiSheetHelper {
                 backCallback = null
             }
             runCatching {
-                val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                overlayContainer.findFocus()?.let { focused ->
+                val focused = overlayContainer.findFocus()
+                if (focused is EditText) {
+                    val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                     imm?.hideSoftInputFromWindow(focused.windowToken, 0)
-                    focused.clearFocus()
                 }
+                focused?.clearFocus()
             }
             runCatching { decor.removeView(overlayContainer) }
+            prevFocusedEdit.get()?.takeIf { it.isAttachedToWindow && it.isShown }?.let { ed ->
+                ed.post {
+                    runCatching {
+                        if (ed.isAttachedToWindow && ed.isShown) {
+                            ed.isCursorVisible = true
+                            if (!ed.hasFocus()) ed.requestFocus()
+                        }
+                    }
+                }
+            }
         }
 
         val handleObj = object : SheetHandle {
@@ -379,7 +400,9 @@ object GeminiSheetHelper {
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
             elevation = dp(activity, 32f).toFloat()
-            isFocusableInTouchMode = true
+            val needsFocus = Build.VERSION.SDK_INT < 33 || hasEditTextChild(body)
+            isFocusableInTouchMode = needsFocus
+            isFocusable = needsFocus
             addView(scrimView)
             addView(sheetCard)
         }
@@ -399,7 +422,7 @@ object GeminiSheetHelper {
         decor.addView(overlayContainer)
         overlayContainer.bringToFront()
         overlayContainer.requestApplyInsets()
-        overlayContainer.requestFocus()
+        if (overlayContainer.isFocusableInTouchMode) overlayContainer.requestFocus()
 
         ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 210L
