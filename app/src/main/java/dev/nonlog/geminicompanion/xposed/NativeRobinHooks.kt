@@ -98,6 +98,8 @@ object NativeRobinHooks {
         val title: String,
         val gtgl: Any,
         val isSelected: Boolean,
+        val isRunning: Boolean = false,
+        val nativeThreadItem: Any? = null,
     )
 
     private data class SyntheticChatTarget(
@@ -858,7 +860,7 @@ object NativeRobinHooks {
             val gtglIdField = gtglStrFields[0]
             val gtglTitleField = gtglStrFields[1]
 
-            fun buildGtak(id: String, displayTitle: String, iconId: Int): Any {
+            fun buildGtak(id: String, displayTitle: String, iconId: Int, hasUnread: Boolean = false): Any {
                 val builder = gtakCreateBuilder.invoke(gtakDefault)!!
                 val builderClass = builder.javaClass
                 builderClass.getMethod("copyOnWrite").invoke(builder)
@@ -869,7 +871,7 @@ object NativeRobinHooks {
                 val inst = instField.get(builder)
                 gtakIdField.set(inst, id)
                 gtakTitleField.set(inst, displayTitle)
-                gtakUnreadField?.setBoolean(inst, false)
+                gtakUnreadField?.setBoolean(inst, hasUnread)
                 gtakIconIdField?.setInt(inst, iconId)
                 gtakBitField0?.setInt(inst, gtakBitField0.getInt(inst) or 0xFFF)
                 return builderClass.getMethod("build").invoke(builder)!!
@@ -1085,7 +1087,11 @@ object NativeRobinHooks {
                                     else if (!rawE.contains(":")) observedThreadIdPrefix = ""
                                     val normId = ProjectStoreState.normalizeConvId(rawE)
                                     val selected = ckuwFieldA.getBoolean(child)
-                                    val kt = KnownThread(normId, rawE, title, gtgl, selected)
+                                    val isRunning = RobinDexResolver.detectThreadRunning(
+                                        runCatching { child.toString() }.getOrDefault(""),
+                                        runCatching { gtgl.toString() }.getOrDefault(""),
+                                    )
+                                    val kt = KnownThread(normId, rawE, title, gtgl, selected, isRunning, child)
                                     if (normId.isNotEmpty()) knownThreadsByConvId[normId] = kt
                                     if (title.isNotEmpty()) knownThreadsByTitle[title.lowercase(Locale.US)] = kt
                                     if (selected) {
@@ -1123,6 +1129,12 @@ object NativeRobinHooks {
                             val isProjActive = activeConvId.isNotEmpty() && proj.items.any {
                                 ProjectStoreState.normalizeConvId(it.convId) == activeConvId
                             }
+                            val isProjRunning = proj.items.any { chat ->
+                                val normCid = ProjectStoreState.normalizeConvId(chat.convId)
+                                val matched = knownThreadsByConvId[normCid]
+                                    ?: knownThreadsByTitle[chat.title.trim().lowercase(Locale.US)]
+                                matched?.isRunning == true
+                            }
                             val gtakId = "gxu_proj_${proj.id}"
                             val iconSpec = ProjectIconCatalog.specFor(proj.icon, proj.iconId)
                             if (isComposePainterIconHookActive) {
@@ -1133,8 +1145,13 @@ object NativeRobinHooks {
                                     if (fallbackId != 0) customProjectDrawableById[gtakId] = fallbackId
                                 }
                             }
-                            val gtak = buildGtak(gtakId, label, proj.iconId.coerceIn(1, 19))
-                            val folderItem = ckuvCtor.newInstance(isProjActive, gtak, 7, false)
+                            val gtak = buildGtak(
+                                gtakId,
+                                label,
+                                proj.iconId.coerceIn(1, 19),
+                                hasUnread = isProjRunning,
+                            )
+                            val folderItem = ckuvCtor.newInstance(isProjActive || isProjRunning, gtak, 7, false)
                             projectChildren.add(folderItem)
 
                             if (!proj.collapsed) {
@@ -1149,12 +1166,18 @@ object NativeRobinHooks {
                                         title = chat.title,
                                         matchedGtgl = matched?.gtgl,
                                     )
-                                    val synGtgl = buildGtgl(null, synId, "\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0${chat.title}")
+                                    val synGtgl = buildGtgl(matched?.gtgl, synId, "\u00A0\u00A0\u00A0\u00A0\u00A0\u00A0${chat.title}")
                                     val isChatSelected = matched?.isSelected == true ||
                                         (normCid.isNotEmpty() && normCid == activeConvId)
-                                    projectChildren.add(
-                                        ckuwCtor.newInstance(isChatSelected, synGtgl, false, 7, false, false)
-                                    )
+                                    val synThreadItem = matched?.nativeThreadItem?.let { nativeItem ->
+                                        runCatching {
+                                            shallowClone(nativeItem).also { cloned ->
+                                                ckuwFieldA.setBoolean(cloned, isChatSelected)
+                                                ckuwFieldB.set(cloned, synGtgl)
+                                            }
+                                        }.getOrNull()
+                                    } ?: ckuwCtor.newInstance(isChatSelected, synGtgl, false, 7, false, false)
+                                    projectChildren.add(synThreadItem)
                                 }
                             }
                         }

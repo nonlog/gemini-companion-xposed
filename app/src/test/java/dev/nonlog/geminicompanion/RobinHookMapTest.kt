@@ -81,4 +81,32 @@ class RobinHookMapTest {
         assertFalse(RobinDexResolver.isRobinEligibleProcess("com.google.android.googlequicksearchbox:interactor"))
         assertFalse(RobinDexResolver.isRobinEligibleProcess("com.google.android.googlequicksearchbox:ukt"))
     }
+
+    @Test
+    fun detectThreadRunningRecognizesNativeThreadAndProtoStates() {
+        assertTrue(
+            RobinDexResolver.detectThreadRunning(
+                "ThreadContent(isSelected=true, thread=..., isInProgress=true, isPinned=false)",
+                "",
+            ),
+        )
+        assertTrue(
+            RobinDexResolver.detectThreadRunning(
+                "ThreadContent(isSelected=false, thread=..., isLoading=true)",
+                "",
+            ),
+        )
+        assertTrue(
+            RobinDexResolver.detectThreadRunning(
+                "ThreadContent(isSelected=false, thread=...)",
+                "id: \"c_123\" task_state: IN_PROGRESS",
+            ),
+        )
+        assertFalse(
+            RobinDexResolver.detectThreadRunning(
+                "ThreadContent(isSelected=true, thread=..., isInProgress=false, isPinned=true)",
+                "id: \"c_123\" title: \"Idle chat\"",
+            ),
+        )
+    }
 }

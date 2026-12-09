@@ -892,4 +892,33 @@ object RobinDexResolver {
             )
         }
     }
+
+    private val threadRunningBoolRegex = Regex(
+        """(?i)\b\w*(?:running|inProgress|in_progress|loading|generating|streaming|pending|busy|progress|activeTask|active_task)\w*\s*=\s*true\b""",
+    )
+    private val threadRunningEnumRegex = Regex(
+        """(?i)\b(?:status|state|taskState|generationState|executionState)\s*=\s*(?:RUNNING|IN_PROGRESS|LOADING|GENERATING|STREAMING|EXECUTING|WORKING|PENDING)\b""",
+    )
+    private val protoRunningBoolRegex = Regex(
+        """(?i)\b(?:is_running|in_progress|is_in_progress|is_loading|is_generating|has_running_task|has_active_task|show_progress)\s*[:=]\s*true\b""",
+    )
+    private val protoRunningEnumRegex = Regex(
+        """(?i)\b(?:IN_PROGRESS|GENERATING|STREAMING|EXECUTING|TASK_RUNNING|RESPONSE_IN_PROGRESS)\b""",
+    )
+
+    fun detectThreadRunning(threadItemToString: String, gtglToString: String): Boolean {
+        if (threadItemToString.isNotEmpty() &&
+            (threadRunningBoolRegex.containsMatchIn(threadItemToString) ||
+                threadRunningEnumRegex.containsMatchIn(threadItemToString))
+        ) {
+            return true
+        }
+        if (gtglToString.isNotEmpty() &&
+            (protoRunningBoolRegex.containsMatchIn(gtglToString) ||
+                protoRunningEnumRegex.containsMatchIn(gtglToString))
+        ) {
+            return true
+        }
+        return false
+    }
 }
