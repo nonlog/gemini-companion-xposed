@@ -1,8 +1,12 @@
 package dev.nonlog.geminicompanion
 
 import dev.nonlog.geminicompanion.model.QuotaParser
+import dev.nonlog.geminicompanion.model.QuotaSnapshot
+import dev.nonlog.geminicompanion.model.QuotaWindow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QuotaParserTest {
@@ -58,5 +62,46 @@ class QuotaParserTest {
         assertEquals("Resets at 04:30", snap.fiveHour?.resetLabel)
         assertEquals(4, snap.weekly?.usedPct)
         assertEquals("Resets December 8 at 11:30", snap.weekly?.resetLabel)
+    }
+
+    @Test
+    fun rejectsStaleQuotaRollbackWithinSameResetWindow() {
+        val baseReset5h = 1_800_000_000_000L
+        val baseReset7d = 1_800_500_000_000L
+        val current = QuotaSnapshot(
+            tier = "ULTRA",
+            fiveHour = QuotaWindow(usedPct = 72, resetAtMs = baseReset5h),
+            weekly = QuotaWindow(usedPct = 10, resetAtMs = baseReset7d),
+            fetchedAtMs = 1_799_990_000_000L,
+            source = "native_viewmodel",
+        )
+        val staleRollback = current.copy(
+            fiveHour = QuotaWindow(usedPct = 66, resetAtMs = baseReset5h),
+            fetchedAtMs = current.fetchedAtMs + 60_000L,
+        )
+        val newerHigher = current.copy(
+            fiveHour = QuotaWindow(usedPct = 75, resetAtMs = baseReset5h),
+            fetchedAtMs = current.fetchedAtMs + 60_000L,
+        )
+        val realWindowReset = current.copy(
+            fiveHour = QuotaWindow(usedPct = 0, resetAtMs = baseReset5h + 5 * 3_600_000L),
+            fetchedAtMs = current.fetchedAtMs + 3_600_000L,
+        )
+        val olderWindow = current.copy(
+            fiveHour = QuotaWindow(usedPct = 80, resetAtMs = baseReset5h - 3_600_000L),
+            fetchedAtMs = current.fetchedAtMs + 60_000L,
+        )
+        val pollutedTier0 = QuotaSnapshot(
+            tier = "TIER0",
+            fiveHour = QuotaWindow(usedPct = 0, resetAtMs = baseReset5h),
+            weekly = QuotaWindow(usedPct = 0, resetAtMs = baseReset7d),
+            fetchedAtMs = current.fetchedAtMs + 60_000L,
+        )
+
+        assertFalse(QuotaSnapshot.shouldAcceptUpdate(current, staleRollback))
+        assertTrue(QuotaSnapshot.shouldAcceptUpdate(current, newerHigher))
+        assertTrue(QuotaSnapshot.shouldAcceptUpdate(current, realWindowReset))
+        assertFalse(QuotaSnapshot.shouldAcceptUpdate(current, olderWindow))
+        assertFalse(QuotaSnapshot.shouldAcceptUpdate(current, pollutedTier0))
     }
 }

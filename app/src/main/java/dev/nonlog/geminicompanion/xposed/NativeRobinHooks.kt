@@ -199,6 +199,7 @@ object NativeRobinHooks {
     private val autoHighSwitchedScopes: MutableSet<String> = Collections.synchronizedSet(HashSet())
     private val originalCkuyMap: MutableMap<Any, Any> = Collections.synchronizedMap(WeakHashMap())
     private val usageLimitsVmByActivity: MutableMap<Activity, Any> = Collections.synchronizedMap(WeakHashMap())
+    private val hookedSectionToggleClasses: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     @Volatile
     private var latestUsageLimitsProvider: Any? = null
@@ -211,6 +212,15 @@ object NativeRobinHooks {
 
     @Volatile
     private var lastQuotaRefreshAtMs: Long = 0L
+
+    @Volatile
+    private var lastProviderScheduleAtMs: Long = 0L
+
+    @Volatile
+    private var lastAcceptedQuota: QuotaSnapshot? = null
+
+    @Volatile
+    private var lastQuotaBroadcastAtMs: Long = 0L
 
     @Volatile
     private var latestSideNavHandler: Any? = null
@@ -439,7 +449,7 @@ object NativeRobinHooks {
         return runCatching {
             val vmClass = Class.forName(USAGE_LIMITS_VM_CLASS, false, cl)
 
-            val vm: Any = run {
+            val vm: Any = cachedProviderVm ?: run {
                 val fromActivity = if (activity != null) {
                     usageLimitsVmByActivity[activity] ?: run {
                         val candidates = ArrayList<Any>()
@@ -958,6 +968,39 @@ object NativeRobinHooks {
                             if (cktmClass.isInstance(v)) {
                                 latestSideNavHandler = v
                             }
+                            if (v.javaClass != cktqClass &&
+                                v.javaClass.interfaces.any { it.name == "kotlin.jvm.functions.Function1" } &&
+                                hookedSectionToggleClasses.add(v.javaClass.name)
+                            ) {
+                                runCatching {
+                                    val fnMethod = v.javaClass.declaredMethods.firstOrNull { m ->
+                                        !Modifier.isStatic(m.modifiers) &&
+                                            m.parameterCount == 1 &&
+                                            !m.isBridge &&
+                                            !m.isSynthetic &&
+                                            m.parameterTypes[0] == Any::class.java
+                                    }?.apply { isAccessible = true }
+                                    if (fnMethod != null) {
+                                        module.hook(fnMethod)
+                                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                                            .intercept { fnChain ->
+                                                if (fnChain.getArg(0) == "projects") {
+                                                    val ctx = appContext
+                                                    if (ctx != null) {
+                                                        val cur = CompanionBridge.loadProjects(ctx)
+                                                        CompanionBridge.saveProjects(
+                                                            ctx,
+                                                            cur.copy(sectionCollapsed = !cur.sectionCollapsed),
+                                                        )
+                                                        notifyStateChanged(ctx)
+                                                        return@intercept hvudUnit
+                                                    }
+                                                }
+                                                fnChain.proceed()
+                                            }
+                                    }
+                                }
+                            }
                             if (ckvgClassRef != null && ckvgClassRef.isInstance(v)) {
                                 if (latestSideNavHandler == null) {
                                     for (sf in ckvgObjFields) {
@@ -1429,33 +1472,35 @@ object NativeRobinHooks {
                                 val isShortClick = cktqObjFields.any { f ->
                                     runCatching { ckvqClass.isInstance(f.get(chain.thisObject)) }.getOrDefault(false)
                                 }
-                                if (!isShortClick) {
-                                    if (latestSideNavHandler == null) {
-                                        for (tf in cktqObjFields) {
-                                            val holder = runCatching { tf.get(chain.thisObject) }.getOrNull() ?: continue
-                                            if (cktmClass.isInstance(holder)) {
-                                                latestSideNavHandler = holder
-                                                break
-                                            } else if (!holder.javaClass.name.startsWith("java.")) {
-                                                val hFields = instanceFieldsCache.getOrPut(holder.javaClass) {
-                                                    holder.javaClass.declaredFields
-                                                        .filter { !Modifier.isStatic(it.modifiers) && !it.type.isPrimitive }
-                                                        .onEach { it.isAccessible = true }
-                                                        .toTypedArray()
-                                                }
-                                                for (hf in hFields) {
-                                                    val hv = runCatching { hf.get(holder) }.getOrNull() ?: continue
-                                                    if (cktmClass.isInstance(hv)) {
-                                                        latestSideNavHandler = hv
-                                                        break
-                                                    }
+                                if (isShortClick) {
+                                    mainHandler.post { onProjectFolderClicked?.invoke(projId) }
+                                    return@intercept hvudUnit
+                                }
+                                if (latestSideNavHandler == null) {
+                                    for (tf in cktqObjFields) {
+                                        val holder = runCatching { tf.get(chain.thisObject) }.getOrNull() ?: continue
+                                        if (cktmClass.isInstance(holder)) {
+                                            latestSideNavHandler = holder
+                                            break
+                                        } else if (!holder.javaClass.name.startsWith("java.")) {
+                                            val hFields = instanceFieldsCache.getOrPut(holder.javaClass) {
+                                                holder.javaClass.declaredFields
+                                                    .filter { !Modifier.isStatic(it.modifiers) && !it.type.isPrimitive }
+                                                    .onEach { it.isAccessible = true }
+                                                    .toTypedArray()
+                                            }
+                                            for (hf in hFields) {
+                                                val hv = runCatching { hf.get(holder) }.getOrNull() ?: continue
+                                                if (cktmClass.isInstance(hv)) {
+                                                    latestSideNavHandler = hv
+                                                    break
                                                 }
                                             }
                                         }
                                     }
-                                    mainHandler.post { onProjectFolderLongClicked?.invoke(projId) }
-                                    return@intercept hvudUnit
                                 }
+                                mainHandler.post { onProjectFolderLongClicked?.invoke(projId) }
+                                return@intercept hvudUnit
                             }
                         }
                     }
@@ -2273,19 +2318,32 @@ object NativeRobinHooks {
                         }
 
                         if (fiveHour != null || weekly != null) {
+                            val nowMs = System.currentTimeMillis()
                             val snap = QuotaSnapshot(
                                 tier = tier,
                                 fiveHour = fiveHour,
                                 weekly = weekly,
-                                fetchedAtMs = System.currentTimeMillis(),
+                                fetchedAtMs = nowMs,
                                 source = "native_viewmodel",
                             )
-                            appContext?.let { CompanionBridge.saveQuota(it, snap) }
-                            xlog(
-                                Log.INFO,
-                                "Captured UsageLimitsViewModel quota: tier=$tier 5h=${fiveHour?.usedPct}% 7d=${weekly?.usedPct}%",
-                            )
-                            mainHandler.post { onQuotaCaptured?.invoke(snap) }
+                            val current = lastAcceptedQuota ?: appContext?.let { CompanionBridge.loadQuota(it) }
+                            if (!QuotaSnapshot.shouldAcceptUpdate(current, snap)) {
+                                xlog(
+                                    Log.DEBUG,
+                                    "Ignored stale UsageLimitsViewModel rollback: tier=$tier 5h=${fiveHour?.usedPct}% (current=${current?.fiveHour?.usedPct}%) 7d=${weekly?.usedPct}% (current=${current?.weekly?.usedPct}%)",
+                                )
+                            } else if (snap.isEquivalentTo(lastAcceptedQuota) && nowMs - lastQuotaBroadcastAtMs < 5 * 60_000L) {
+                                // Same values emitted by 60s countdown ticker; skip redundant save/broadcast
+                            } else {
+                                lastAcceptedQuota = snap
+                                lastQuotaBroadcastAtMs = nowMs
+                                appContext?.let { CompanionBridge.saveQuota(it, snap) }
+                                xlog(
+                                    Log.INFO,
+                                    "Captured UsageLimitsViewModel quota: tier=$tier 5h=${fiveHour?.usedPct}% 7d=${weekly?.usedPct}%",
+                                )
+                                mainHandler.post { onQuotaCaptured?.invoke(snap) }
+                            }
                         }
                     }.onFailure { e ->
                         xlog(Log.WARN, "Quota capture error: ${e.message}")
@@ -2309,8 +2367,11 @@ object NativeRobinHooks {
                                 val isNewProvider = latestUsageLimitsProvider !== provider
                                 latestUsageLimitsProvider = provider
                                 if (isNewProvider) {
-                                    val shouldSchedule = System.currentTimeMillis() - lastQuotaRefreshAtMs > 45_000L
+                                    val nowMs = System.currentTimeMillis()
+                                    val shouldSchedule = nowMs - lastQuotaRefreshAtMs > 45_000L &&
+                                        nowMs - lastProviderScheduleAtMs > 10_000L
                                     if (shouldSchedule) {
+                                        lastProviderScheduleAtMs = nowMs
                                         xlog(Log.INFO, "Captured Hilt UsageLimitsViewModel provider from ${xtyClass.name}.${mapMethod.name}()")
                                         mainHandler.postDelayed({
                                             val s = ensureFreshCache()?.first

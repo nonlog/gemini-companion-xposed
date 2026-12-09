@@ -156,17 +156,11 @@ class QuotaCardOverlay(
 
     fun loadInitial() {
         val cached = CompanionBridge.loadQuota(activity)
-        latestQuota = if (cached != null && isPollutedTier0(cached)) null else cached
-    }
-
-    private fun isPollutedTier0(snap: QuotaSnapshot): Boolean {
-        val isTier0 = snap.tier.equals("TIER0", ignoreCase = true)
-        val allZero = (snap.fiveHour?.usedPct ?: 0) == 0 && (snap.weekly?.usedPct ?: 0) == 0
-        return isTier0 && allZero
+        latestQuota = if (cached != null && cached.isPollutedTier0()) null else cached
     }
 
     fun onQuotaUpdated(snap: QuotaSnapshot) {
-        if (isPollutedTier0(snap)) return
+        if (!QuotaSnapshot.shouldAcceptUpdate(latestQuota, snap)) return
         latestQuota = snap
         renderBadge(CompanionBridge.loadSettings(activity))
     }
@@ -174,7 +168,7 @@ class QuotaCardOverlay(
     fun onNativeUsageNodesObserved(nodes: List<UiNodeSnapshot>) {
         val lines = nodes.mapNotNull { it.text.takeIf { s -> s.isNotBlank() } }
         val parsed = QuotaParser.parseNativeUsageLines(lines) ?: return
-        if (isPollutedTier0(parsed)) return
+        if (!QuotaSnapshot.shouldAcceptUpdate(latestQuota, parsed)) return
 
         val prev = latestQuota
         if (prev != null &&
@@ -485,7 +479,7 @@ class QuotaCardOverlay(
     private fun showQuotaBottomSheet() {
         NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = false)
         val settings = CompanionBridge.loadSettings(activity)
-        val snap = latestQuota ?: CompanionBridge.loadQuota(activity)?.takeUnless { isPollutedTier0(it) }
+        val snap = latestQuota ?: CompanionBridge.loadQuota(activity)?.takeUnless { it.isPollutedTier0() }
         latestQuota = snap
 
         val tierLabel = snap?.tier?.takeIf { it.isNotBlank() && !it.equals("TIER0", ignoreCase = true) }

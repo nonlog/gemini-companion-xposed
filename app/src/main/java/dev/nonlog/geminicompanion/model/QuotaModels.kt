@@ -6,6 +6,7 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -49,6 +50,21 @@ data class QuotaSnapshot(
 ) {
     val hasData: Boolean get() = fiveHour != null || weekly != null
 
+    fun isPollutedTier0(): Boolean {
+        val isTier0 = tier.equals("TIER0", ignoreCase = true)
+        val allZero = (fiveHour?.usedPct ?: 0) == 0 && (weekly?.usedPct ?: 0) == 0
+        return isTier0 && allZero
+    }
+
+    fun isEquivalentTo(other: QuotaSnapshot?): Boolean {
+        if (other == null) return false
+        return tier.equals(other.tier, ignoreCase = true) &&
+            fiveHour?.usedPct == other.fiveHour?.usedPct &&
+            fiveHour?.resetAtMs == other.fiveHour?.resetAtMs &&
+            weekly?.usedPct == other.weekly?.usedPct &&
+            weekly?.resetAtMs == other.weekly?.resetAtMs
+    }
+
     fun toJsonString(): String {
         val obj = JSONObject()
         obj.put("tier", tier)
@@ -72,6 +88,55 @@ data class QuotaSnapshot(
     }
 
     companion object {
+        private const val WINDOW_DRIFT_TOLERANCE_MS = 120_000L
+        private const val OLDER_WINDOW_MARGIN_MS = 60_000L
+        private const val NO_RESET_ROLLBACK_WINDOW_MS = 15 * 60_000L
+
+        private fun isWindowRegression(
+            current: QuotaWindow?,
+            incoming: QuotaWindow?,
+            currentFetchedAtMs: Long,
+            incomingFetchedAtMs: Long,
+        ): Boolean {
+            if (current == null || incoming == null) return false
+            val curReset = current.resetAtMs
+            val incReset = incoming.resetAtMs
+            if (curReset != null && incReset != null) {
+                if (incReset < curReset - OLDER_WINDOW_MARGIN_MS) return true
+                if (incReset > curReset + WINDOW_DRIFT_TOLERANCE_MS) return false
+                return incoming.usedPct < current.usedPct
+            }
+            if (incoming.usedPct < current.usedPct) {
+                val sameLabel = !current.resetLabel.isNullOrBlank() &&
+                    current.resetLabel.equals(incoming.resetLabel, ignoreCase = true)
+                val withinShortWindow = incomingFetchedAtMs - currentFetchedAtMs < NO_RESET_ROLLBACK_WINDOW_MS
+                if (sameLabel || withinShortWindow) return true
+            }
+            return false
+        }
+
+        /**
+         * Guards against stale UsageLimitsViewModel 60s countdown ticks rolling back a newer quota snapshot
+         * within the same 5-hour / weekly reset window, while still allowing real window resets and tier changes.
+         */
+        fun shouldAcceptUpdate(current: QuotaSnapshot?, incoming: QuotaSnapshot): Boolean {
+            if (!incoming.hasData || incoming.isPollutedTier0()) return false
+            if (current == null || !current.hasData || current.isPollutedTier0()) return true
+            if (current.tier.isNotBlank() &&
+                incoming.tier.isNotBlank() &&
+                !current.tier.equals(incoming.tier, ignoreCase = true)
+            ) {
+                return true
+            }
+            if (isWindowRegression(current.fiveHour, incoming.fiveHour, current.fetchedAtMs, incoming.fetchedAtMs)) {
+                return false
+            }
+            if (isWindowRegression(current.weekly, incoming.weekly, current.fetchedAtMs, incoming.fetchedAtMs)) {
+                return false
+            }
+            return true
+        }
+
         fun fromJsonString(raw: String?): QuotaSnapshot? {
             if (raw.isNullOrBlank()) return null
             return try {
