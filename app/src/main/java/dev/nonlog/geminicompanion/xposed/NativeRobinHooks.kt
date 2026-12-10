@@ -12,6 +12,7 @@ import android.view.View
 import android.widget.EditText
 import java.lang.ref.WeakReference
 import dev.nonlog.geminicompanion.model.CompanionSettings
+import dev.nonlog.geminicompanion.model.ProjectChatItem
 import dev.nonlog.geminicompanion.model.ProjectIconCatalog
 import dev.nonlog.geminicompanion.model.ProjectStoreState
 import dev.nonlog.geminicompanion.model.QuotaSnapshot
@@ -100,6 +101,7 @@ object NativeRobinHooks {
         val isSelected: Boolean,
         val isRunning: Boolean = false,
         val nativeThreadItem: Any? = null,
+        val recencyRank: Int = Int.MAX_VALUE,
     )
 
     private data class SyntheticChatTarget(
@@ -1164,7 +1166,16 @@ object NativeRobinHooks {
                                         runCatching { child.toString() }.getOrDefault(""),
                                         runCatching { gtgl.toString() }.getOrDefault(""),
                                     )
-                                    val kt = KnownThread(normId, rawE, title, gtgl, selected, isRunning, child)
+                                    val kt = KnownThread(
+                                        normConvId = normId,
+                                        rawThreadId = rawE,
+                                        title = title,
+                                        gtgl = gtgl,
+                                        isSelected = selected,
+                                        isRunning = isRunning,
+                                        nativeThreadItem = child,
+                                        recencyRank = recentsRealThreadCount - 1,
+                                    )
                                     if (normId.isNotEmpty()) {
                                         seenNormIds.add(normId)
                                         knownThreadsByConvId[normId] = kt
@@ -1182,8 +1193,8 @@ object NativeRobinHooks {
                             }
                             if (seenNormIds.isNotEmpty()) {
                                 for ((cid, oldKt) in knownThreadsByConvId.entries) {
-                                    if (oldKt.isRunning && !seenNormIds.contains(cid)) {
-                                        val cleared = oldKt.copy(isRunning = false)
+                                    if (!seenNormIds.contains(cid) && (oldKt.isRunning || oldKt.recencyRank != Int.MAX_VALUE)) {
+                                        val cleared = oldKt.copy(isRunning = false, recencyRank = Int.MAX_VALUE)
                                         knownThreadsByConvId[cid] = cleared
                                         if (oldKt.title.isNotEmpty()) {
                                             knownThreadsByTitle[oldKt.title.lowercase(Locale.US)] = cleared
@@ -1248,14 +1259,22 @@ object NativeRobinHooks {
                             projectChildren.add(folderItem)
 
                             if (!proj.collapsed) {
-                                val resolvedChats = proj.items.map { chat ->
+                                val resolvedChats = proj.items.mapIndexed { idx, chat ->
                                     val normCid = ProjectStoreState.normalizeConvId(chat.convId)
                                     val matched = knownThreadsByConvId[normCid]
                                         ?: knownThreadsByTitle[chat.title.trim().lowercase(Locale.US)]
-                                    Triple(chat, normCid, matched)
+                                    Triple(chat, normCid, matched) to idx
                                 }
-                                val orderedChats = resolvedChats.filter { it.third?.isRunning == true } +
-                                    resolvedChats.filter { it.third?.isRunning != true }
+                                val orderedChats = resolvedChats
+                                    .sortedWith(
+                                        compareBy<Pair<Triple<ProjectChatItem, String, KnownThread?>, Int>>(
+                                            { if (it.first.third?.isRunning == true) 0 else 1 },
+                                            { it.first.third?.recencyRank ?: Int.MAX_VALUE },
+                                            { -it.first.first.addedAt },
+                                            { it.second },
+                                        )
+                                    )
+                                    .map { it.first }
                                 for ((chat, normCid, matched) in orderedChats) {
                                     val synId = "gxu_item::${proj.id}::${chat.convId}"
                                     syntheticChatTargets[synId] = SyntheticChatTarget(
