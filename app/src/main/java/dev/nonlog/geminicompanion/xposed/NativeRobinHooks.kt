@@ -466,50 +466,50 @@ object NativeRobinHooks {
 
         return runCatching {
             val vmClass = Class.forName(USAGE_LIMITS_VM_CLASS, false, cl)
-
-            val vm: Any = cachedProviderVm ?: run {
-                val fromActivity = if (activity != null) {
-                    usageLimitsVmByActivity[activity] ?: run {
-                        val candidates = ArrayList<Any>()
-                        runCatching {
-                            val sfm = activity.javaClass.getMethod("getSupportFragmentManager").invoke(activity)
-                            if (sfm != null) collectFragmentsRecursively(sfm, candidates)
-                        }
-                        candidates.add(activity)
-                        val created = candidates.asReversed().firstNotNullOfOrNull { owner ->
-                            tryCreateViewModelFromOwner(owner, vmClass)
-                        }
-                        if (created != null) {
-                            usageLimitsVmByActivity[activity] = created
-                        }
-                        created
-                    }
-                } else {
-                    null
+            if (force) {
+                cachedProviderVm = null
+                cachedProviderOwner = null
+                if (activity != null) {
+                    usageLimitsVmByActivity.remove(activity)
                 }
+            }
 
-                if (fromActivity != null) {
-                    fromActivity
-                } else {
-                    val provider = latestUsageLimitsProvider
-                        ?: error("No Hilt Fragment or UsageLimitsViewModel provider ready yet")
-                    val existing = if (cachedProviderOwner === provider) cachedProviderVm else null
-                    if (existing != null) {
-                        existing
-                    } else {
-                        val getMethod = provider.javaClass.methods.firstOrNull { m ->
-                            m.parameterCount == 0 &&
-                                m.returnType == Any::class.java &&
-                                m.name != "toString" &&
-                                m.name != "clone"
-                        } ?: error("No provider getter on ${provider.javaClass.name}")
-                        val created = getMethod.invoke(provider)
-                            ?: error("Hilt provider returned null UsageLimitsViewModel")
-                        cachedProviderOwner = provider
-                        cachedProviderVm = created
-                        created
+            fun resolveFromActivity(): Any? {
+                if (activity == null || activity.isFinishing || activity.isDestroyed) return null
+                return usageLimitsVmByActivity[activity] ?: run {
+                    val candidates = ArrayList<Any>()
+                    runCatching {
+                        val sfm = activity.javaClass.getMethod("getSupportFragmentManager").invoke(activity)
+                        if (sfm != null) collectFragmentsRecursively(sfm, candidates)
                     }
+                    candidates.add(activity)
+                    val created = candidates.asReversed().firstNotNullOfOrNull { owner ->
+                        tryCreateViewModelFromOwner(owner, vmClass)
+                    }
+                    if (created != null) {
+                        usageLimitsVmByActivity[activity] = created
+                    }
+                    created
                 }
+            }
+
+            fun resolveFromProvider(allowCached: Boolean): Any {
+                val provider = latestUsageLimitsProvider
+                    ?: error("No Hilt Fragment or UsageLimitsViewModel provider ready yet")
+                if (allowCached && cachedProviderOwner === provider && cachedProviderVm != null) {
+                    return cachedProviderVm!!
+                }
+                val getMethod = provider.javaClass.methods.firstOrNull { m ->
+                    m.parameterCount == 0 &&
+                        m.returnType == Any::class.java &&
+                        m.name != "toString" &&
+                        m.name != "clone"
+                } ?: error("No provider getter on ${provider.javaClass.name}")
+                val created = getMethod.invoke(provider)
+                    ?: error("Hilt provider returned null UsageLimitsViewModel")
+                cachedProviderOwner = provider
+                cachedProviderVm = created
+                return created
             }
 
             val fetchMethod = vmClass.declaredMethods.first { m ->
@@ -518,10 +518,36 @@ object NativeRobinHooks {
                     m.parameterTypes[0] == Context::class.java &&
                     m.returnType == Void.TYPE
             }.apply { isAccessible = true }
+
+            val privateJobField = vmClass.declaredFields.firstOrNull { f ->
+                !Modifier.isStatic(f.modifiers) &&
+                    Modifier.isPrivate(f.modifiers) &&
+                    !Modifier.isFinal(f.modifiers) &&
+                    !f.type.isPrimitive
+            }?.apply { isAccessible = true }
+
+            var usedSource = "activity"
+            var vm: Any = resolveFromActivity() ?: run {
+                usedSource = "provider"
+                resolveFromProvider(allowCached = !force)
+            }
             fetchMethod.invoke(vm, ctx)
+
+            val jobStr = runCatching { privateJobField?.get(vm)?.toString() }.getOrNull().orEmpty()
+            if (jobStr.contains("Cancelled", ignoreCase = true) || jobStr.contains("Cancelling", ignoreCase = true)) {
+                cachedProviderVm = null
+                cachedProviderOwner = null
+                if (activity != null) usageLimitsVmByActivity.remove(activity)
+                if (latestUsageLimitsProvider != null) {
+                    usedSource = "provider_retry"
+                    vm = resolveFromProvider(allowCached = false)
+                    fetchMethod.invoke(vm, ctx)
+                }
+            }
+            val finalJobStr = runCatching { privateJobField?.get(vm)?.toString() }.getOrNull().orEmpty()
             xlog(
                 Log.INFO,
-                "Triggered background UsageLimitsViewModel.${fetchMethod.name}(Context) refresh (force=$force, viaProvider=${latestUsageLimitsProvider != null})",
+                "Triggered background UsageLimitsViewModel.${fetchMethod.name}(Context) refresh (force=$force, source=$usedSource, job=${finalJobStr.take(40)})",
             )
             true
         }.onFailure { t ->
@@ -2654,6 +2680,8 @@ object NativeRobinHooks {
                                 val isNewProvider = latestUsageLimitsProvider !== provider
                                 latestUsageLimitsProvider = provider
                                 if (isNewProvider) {
+                                    cachedProviderOwner = null
+                                    cachedProviderVm = null
                                     val nowMs = System.currentTimeMillis()
                                     val shouldSchedule = nowMs - lastQuotaRefreshAtMs > 45_000L &&
                                         nowMs - lastProviderScheduleAtMs > 10_000L
