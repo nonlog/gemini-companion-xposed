@@ -252,6 +252,16 @@ object RobinDexResolver {
     @Volatile
     private var memoryCached: RobinHookMap? = null
 
+    fun extractOnLoadMoreToken(argsToString: String): String? {
+        val marker = ", onLoadMore="
+        val start = argsToString.indexOf(marker)
+        if (start < 0) return null
+        val valStart = start + marker.length
+        val end = argsToString.indexOf(", onToggleSection=", valStart)
+        if (end <= valStart) return null
+        return argsToString.substring(valStart, end).trim().takeIf { it.isNotEmpty() }
+    }
+
     fun isRobinEligibleProcess(processName: String): Boolean {
         if (processName.isBlank()) return true
         return processName == "com.google.android.googlequicksearchbox" ||

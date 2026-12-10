@@ -217,6 +217,20 @@ object NativeRobinHooks {
     private const val COMPOSE_BLUE_PILL_LIGHT_LONG = 0xFFD3E3FDL shl 32
     private const val COMPOSE_BLUE_PILL_LIGHT_FG_LONG = 0xFF041E49L shl 32
     private const val DELETE_BTN_WRAPPED_TAG = 0x47585544
+    private const val AUTO_LOAD_MORE_TARGET_THREADS = 35
+    private const val AUTO_LOAD_MORE_COOLDOWN_MS = 2500L
+
+    @Volatile
+    private var ckvqOnLoadMoreField: Field? = null
+
+    @Volatile
+    private var ckvqOnLoadMoreResolved: Boolean = false
+
+    @Volatile
+    private var lastAutoLoadMoreRecentsSize: Int = -1
+
+    @Volatile
+    private var lastAutoLoadMoreAtMs: Long = 0L
 
     @Volatile
     private var projectChatPaddingActive: Boolean = false
@@ -1119,12 +1133,22 @@ object NativeRobinHooks {
                         val recentsHeader = bodyList.firstOrNull {
                             it != null && it.javaClass == ckupClass && ckupIdField.get(it) == "recents"
                         }
+                        var recentsTotalSize = 0
+                        var recentsRealThreadCount = 0
+                        var recentsHasLoaderTail = false
+                        var recentsCollapsed = false
                         if (recentsHeader != null) {
+                            recentsCollapsed = ckupBoolFields.firstOrNull()?.let {
+                                runCatching { it.getBoolean(recentsHeader) }.getOrDefault(false)
+                            } ?: false
                             @Suppress("UNCHECKED_CAST")
                             val recChildren = ckupChildrenField.get(recentsHeader) as? List<Any?> ?: emptyList()
+                            recentsTotalSize = recChildren.size
+                            recentsHasLoaderTail = recChildren.lastOrNull()?.toString()?.startsWith("Loader(") == true
                             val seenNormIds = HashSet<String>(recChildren.size)
                             for (child in recChildren) {
                                 if (child != null && child.javaClass == ckuwClass) {
+                                    recentsRealThreadCount++
                                     val gtgl = ckuwFieldB.get(child) ?: continue
                                     val rawE = (gtglIdField.get(gtgl) as? String)?.trim().orEmpty()
                                     val title = (gtglTitleField.get(gtgl) as? String)?.trim().orEmpty()
@@ -1405,6 +1429,57 @@ object NativeRobinHooks {
 
                         val newCkvq = shallowClone(origCkvq)
                         ckvqUiStateField.set(newCkvq, newCkuy)
+
+                        // Auto-prefetch All (recents) next page when Projects pushes All below initial viewport
+                        if (recentsHeader != null &&
+                            !recentsCollapsed &&
+                            recentsHasLoaderTail &&
+                            recentsRealThreadCount in 1 until AUTO_LOAD_MORE_TARGET_THREADS &&
+                            projectChildren.size > 1
+                        ) {
+                            val nowMs = android.os.SystemClock.uptimeMillis()
+                            val sizeChanged = recentsTotalSize != lastAutoLoadMoreRecentsSize
+                            val cooldownPassed = nowMs - lastAutoLoadMoreAtMs >= AUTO_LOAD_MORE_COOLDOWN_MS
+                            if (sizeChanged && cooldownPassed) {
+                                if (!ckvqOnLoadMoreResolved) {
+                                    ckvqOnLoadMoreResolved = true
+                                    val token = runCatching { RobinDexResolver.extractOnLoadMoreToken(origCkvq.toString()) }.getOrNull()
+                                    if (token != null) {
+                                        ckvqOnLoadMoreField = ckvqAllInstanceFields.firstOrNull { f ->
+                                            val v = runCatching { f.get(origCkvq) }.getOrNull() ?: return@firstOrNull false
+                                            val hasZeroArgInvoke = v.javaClass.methods.any { m ->
+                                                m.name == "invoke" && m.parameterCount == 0
+                                            }
+                                            hasZeroArgInvoke && runCatching { v.toString() == token }.getOrDefault(false)
+                                        }
+                                        xlog(
+                                            Log.INFO,
+                                            "Resolved ThreadsIaScreenV3Args.onLoadMore field: ${ckvqOnLoadMoreField?.name ?: "none"}",
+                                        )
+                                    }
+                                }
+                                val loadMoreFn = ckvqOnLoadMoreField?.let { runCatching { it.get(origCkvq) }.getOrNull() }
+                                val invokeMethod = loadMoreFn?.javaClass?.methods?.firstOrNull { m ->
+                                    m.name == "invoke" && m.parameterCount == 0
+                                }
+                                if (loadMoreFn != null && invokeMethod != null) {
+                                    lastAutoLoadMoreRecentsSize = recentsTotalSize
+                                    lastAutoLoadMoreAtMs = nowMs
+                                    mainHandler.post {
+                                        runCatching {
+                                            invokeMethod.invoke(loadMoreFn)
+                                            xlog(
+                                                Log.INFO,
+                                                "Auto-triggered All onLoadMore prefetch (threads=$recentsRealThreadCount, total=$recentsTotalSize)",
+                                            )
+                                        }.onFailure { err ->
+                                            xlog(Log.WARN, "Auto onLoadMore prefetch failed: ${err.message}")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         return@intercept chain.proceed(arrayOf(newCkvq, chain.getArg(1), chain.getArg(2)))
                     }.onFailure { t ->
                         xlog(Log.ERROR, "SideNav transform error: ${t.javaClass.simpleName}: ${t.message}", t)

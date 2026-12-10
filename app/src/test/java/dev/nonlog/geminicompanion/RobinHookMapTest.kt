@@ -115,4 +115,11 @@ class RobinHookMapTest {
             ),
         )
     }
+
+    @Test
+    fun extractOnLoadMoreTokenParsesThreadsIaScreenV3Args() {
+        val sample = "ThreadsIaScreenV3Args(uiState=cnil@1, enablePullToRefresh=true, onLoadMore=cniy@7f3a12, onToggleSection=cnjf@9a1b)"
+        assertEquals("cniy@7f3a12", RobinDexResolver.extractOnLoadMoreToken(sample))
+        assertNull(RobinDexResolver.extractOnLoadMoreToken("ThreadsIaScreenV3Args(uiState=cnil@1)"))
+    }
 }
