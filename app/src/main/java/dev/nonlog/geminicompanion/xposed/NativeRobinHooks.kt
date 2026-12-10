@@ -203,6 +203,8 @@ object NativeRobinHooks {
     private val usageLimitsVmByActivity: MutableMap<Activity, Any> = Collections.synchronizedMap(WeakHashMap())
     private val hookedSectionToggleClasses: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val listItemTitleFieldCache = ConcurrentHashMap<Class<*>, Field>()
+    private val paddedChatModifiers: MutableSet<Any> =
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap<Any, Boolean>()))
 
     @Volatile
     private var highlightedProjectLabels: Set<String> = emptySet()
@@ -1798,7 +1800,8 @@ object NativeRobinHooks {
                                 } else {
                                     newModifier
                                 }
-                                val padded = if (baseModifier != null) {
+                                val alreadyPadded = baseModifier != null && paddedChatModifiers.contains(baseModifier)
+                                val padded = if (baseModifier != null && !alreadyPadded) {
                                     runCatching {
                                         modifierPaddingMethod!!.invoke(
                                             null,
@@ -1813,6 +1816,7 @@ object NativeRobinHooks {
                                     null
                                 }
                                 if (padded != null) {
+                                    paddedChatModifiers.add(padded)
                                     newModifier = padded
                                     newDefaultMask = newDefaultMask and 2.inv()
                                     modified = true
