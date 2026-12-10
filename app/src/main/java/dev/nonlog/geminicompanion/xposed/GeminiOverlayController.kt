@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -15,6 +16,7 @@ import android.widget.EditText
 import dev.nonlog.geminicompanion.model.CompanionSettings
 import dev.nonlog.geminicompanion.storage.CompanionBridge
 import dev.nonlog.geminicompanion.storage.CompanionProvider
+import java.lang.ref.WeakReference
 
 class GeminiOverlayController(
     private val activity: Activity,
@@ -41,10 +43,15 @@ class GeminiOverlayController(
     private var attached = false
     private var destroyed = false
     private var syncPending = false
+    private var quickMentionSyncPending = false
     private var lastDrawerOpen: Boolean? = null
     private var lastResumeAtMs: Long = 0L
     private var activePreDrawDrawer: ViewGroup? = null
     private var activePreDrawRoot: View? = null
+    private var lastFocusedComposerEditRef: WeakReference<EditText>? = null
+    private var lastComposerFocusAtMs: Long = 0L
+    private var lastAttachmentsVisible: Boolean = false
+    private var cachedAttachmentsViewId: Int = -1
 
     private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
         val d = activePreDrawDrawer
@@ -72,16 +79,37 @@ class GeminiOverlayController(
 
     private val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
         val d = activePreDrawDrawer?.takeIf { it.isAttachedToWindow }
+        val decor = activity.window?.decorView
+        val nowMs = SystemClock.uptimeMillis()
+        val currentEdit = activity.currentFocus as? EditText
+        if (currentEdit != null && currentEdit.isAttachedToWindow && lastDrawerOpen != true) {
+            lastFocusedComposerEditRef = WeakReference(currentEdit)
+            lastComposerFocusAtMs = nowMs
+        }
+
+        // Guard against cursor/focus loss when pasting an image into the composer:
+        // when assistant_robin_input_collapsed_attachments transitions GONE -> VISIBLE right
+        // after the user focused the composer EditText, restore blinking cursor + focus once.
+        val attachmentsVisible = isComposerAttachmentsVisible(decor)
+        if (attachmentsVisible && !lastAttachmentsVisible && lastDrawerOpen != true) {
+            val recentEdit = lastFocusedComposerEditRef?.get()
+            if (recentEdit != null && recentEdit.isAttachedToWindow && (nowMs - lastComposerFocusAtMs) <= 2000L) {
+                restoreComposerCursor(recentEdit)
+            }
+        }
+        lastAttachmentsVisible = attachmentsVisible
+
         // CRITICAL: While the sidebar is closed and native ViewModel hooks are active, do ZERO
         // layout-driven sync or AccessibilityNodeProvider polling so Compose BasicTextField
         // and Gboard IME focus are never disturbed during typing!
-        val typingInComposer = activity.currentFocus is EditText && lastDrawerOpen != true
+        val typingInComposer = currentEdit != null && lastDrawerOpen != true
         val drawerClosedFastPath = d != null && (d.visibility != View.VISIBLE || (d.width > 0 && d.translationX <= -(d.width * 0.95f))) && lastDrawerOpen == false &&
             NativeRobinHooks.isQuotaHookActive && NativeRobinHooks.isAutoHighHookActive
         if (typingInComposer || drawerClosedFastPath) {
-            val decor = activity.window?.decorView
-            if (settings.enabled && settings.quickMentionEnabled && !quickMentionOverlay.isAttachedToLiveActionBar(decor)) {
+            if (settings.enabled && settings.quickMentionEnabled && !quickMentionSyncPending && !quickMentionOverlay.isAttachedToLiveActionBar(decor)) {
+                quickMentionSyncPending = true
                 mainHandler.post {
+                    quickMentionSyncPending = false
                     if (!destroyed && !activity.isFinishing) {
                         quickMentionOverlay.attachOrUpdate(activity.window?.decorView, settings)
                     }
@@ -90,6 +118,52 @@ class GeminiOverlayController(
             return@OnGlobalLayoutListener
         }
         scheduleSync(delayMs = 140L)
+    }
+
+    private fun isComposerAttachmentsVisible(decor: View?): Boolean {
+        if (decor == null) return false
+        if (cachedAttachmentsViewId < 0) {
+            cachedAttachmentsViewId = decor.resources.getIdentifier(
+                "assistant_robin_input_collapsed_attachments",
+                "id",
+                decor.context.packageName,
+            )
+        }
+        val id = cachedAttachmentsViewId
+        if (id == 0) return false
+        val queue = ArrayDeque<View>()
+        queue.add(decor)
+        while (queue.isNotEmpty()) {
+            val v = queue.removeFirst()
+            if (v.id == id && v.isAttachedToWindow && v.visibility == View.VISIBLE && v.isShown) {
+                return true
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) queue.add(v.getChildAt(i))
+            }
+        }
+        return false
+    }
+
+    private fun restoreComposerCursor(editText: EditText) {
+        val applyRestore = Runnable {
+            runCatching {
+                if (!destroyed && !activity.isFinishing && lastDrawerOpen != true &&
+                    editText.isAttachedToWindow && editText.isShown
+                ) {
+                    editText.isCursorVisible = true
+                    if (!editText.hasFocus()) {
+                        editText.requestFocus()
+                    }
+                    val len = editText.text?.length ?: 0
+                    if (editText.selectionStart < 0) {
+                        editText.setSelection(len)
+                    }
+                }
+            }
+        }
+        editText.post(applyRestore)
+        mainHandler.postDelayed(applyRestore, 120L)
     }
 
     private val syncRunnable = Runnable {

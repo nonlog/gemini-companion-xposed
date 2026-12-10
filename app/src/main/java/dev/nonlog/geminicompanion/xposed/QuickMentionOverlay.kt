@@ -84,7 +84,7 @@ class QuickMentionOverlay(
         if (plus != null && plusHostRef?.get() !== plus) {
             plusHostRef = WeakReference(plus)
         }
-        if (activity.window?.callback !is PlusLongPressWindowCallback) return false
+        if (plusWindowCallback == null && activity.window?.callback !is PlusLongPressWindowCallback) return false
         return true
     }
 
@@ -137,6 +137,8 @@ class QuickMentionOverlay(
             marginEnd = 0
         }
         val focusedEdit = activity.currentFocus as? EditText
+        val savedSelStart = focusedEdit?.selectionStart ?: -1
+        val savedSelEnd = focusedEdit?.selectionEnd ?: -1
         runCatching {
             bar.addView(btn, insertIndex.coerceIn(0, bar.childCount), lp)
             trackMountedBar(bar)
@@ -147,6 +149,12 @@ class QuickMentionOverlay(
                         if (focusedEdit.isAttachedToWindow && focusedEdit.isShown) {
                             focusedEdit.isCursorVisible = true
                             if (!focusedEdit.hasFocus()) focusedEdit.requestFocus()
+                            val len = focusedEdit.text?.length ?: 0
+                            if (focusedEdit.selectionStart < 0 && savedSelStart >= 0) {
+                                val start = savedSelStart.coerceIn(0, len)
+                                val end = savedSelEnd.coerceIn(start, len)
+                                focusedEdit.setSelection(start, end)
+                            }
                         }
                     }
                 }
@@ -209,7 +217,7 @@ class QuickMentionOverlay(
         queue.add(decorView)
         while (queue.isNotEmpty()) {
             val v = queue.removeFirst()
-            if (v is LinearLayout && v.isAttachedToWindow && v.visibility == View.VISIBLE) {
+            if (v is LinearLayout && v.isAttachedToWindow) {
                 val entryName = if (v.id != View.NO_ID) {
                     runCatching { v.resources.getResourceEntryName(v.id) }.getOrNull()
                 } else {
@@ -217,7 +225,7 @@ class QuickMentionOverlay(
                 }
                 val isKnownBar = entryName == "assistant_robin_input_collapsed_action_bar" ||
                     entryName == "assistant_robin_input_expanded_action_bar" ||
-                    (v.orientation == LinearLayout.HORIZONTAL && findPlusButton(v) != null)
+                    (v.visibility == View.VISIBLE && v.orientation == LinearLayout.HORIZONTAL && findPlusButton(v) != null)
                 if (isKnownBar) {
                     out.add(v)
                 }
@@ -337,6 +345,11 @@ class QuickMentionOverlay(
         val currentCb = window.callback ?: return
         if (currentCb is PlusLongPressWindowCallback) {
             plusWindowCallback = currentCb
+            return
+        }
+        if (plusWindowCallback != null && currentCb !== plusWindowCallback?.delegate) {
+            // Another transient wrapper (e.g. floating paste ActionMode) wrapped our callback;
+            // do not re-wrap window.callback mid-gesture/mid-paste.
             return
         }
         val wrapped = PlusLongPressWindowCallback(currentCb)
@@ -473,6 +486,7 @@ class QuickMentionOverlay(
             isLongClickable = true
             isFocusable = false
             isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             val circleSize = dp(32f)
             addView(
                 iconIv,
