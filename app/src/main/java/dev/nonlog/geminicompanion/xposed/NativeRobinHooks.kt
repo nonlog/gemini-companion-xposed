@@ -235,6 +235,9 @@ object NativeRobinHooks {
     private var lastAutoLoadMoreAtMs: Long = 0L
 
     @Volatile
+    private var lastTitlePersistAtMs: Long = 0L
+
+    @Volatile
     private var projectChatPaddingActive: Boolean = false
 
     @Volatile
@@ -1226,10 +1229,20 @@ object NativeRobinHooks {
                         val projectChildren = ArrayList<Any>()
                         projectChildren.add(buildQuickLink(newProjectEnum, foundNewChat ?: anyQuickLinkTemplate))
                         val nextHighlightedLabels = HashSet<String>()
+                        val pendingTitleUpdates = HashMap<String, String>()
                         val activeChatGenerating = activeConvId.isNotEmpty() &&
                             runCatching { onIsActiveChatGenerating?.invoke() == true }.getOrDefault(false)
 
                         for (proj in projState.projects) {
+                            for (chat in proj.items) {
+                                val normCid = ProjectStoreState.normalizeConvId(chat.convId)
+                                if (normCid.isNotEmpty()) {
+                                    val liveTitle = knownThreadsByConvId[normCid]?.title?.trim().orEmpty()
+                                    if (liveTitle.isNotEmpty() && liveTitle != chat.title) {
+                                        pendingTitleUpdates[normCid] = liveTitle
+                                    }
+                                }
+                            }
                             val label = if (proj.items.isNotEmpty()) {
                                 "${proj.name}  ·  ${proj.items.size}"
                             } else {
@@ -1292,15 +1305,16 @@ object NativeRobinHooks {
                                     )
                                     .map { it.first }
                                 for ((chat, normCid, matched) in orderedChats) {
+                                    val displayTitle = matched?.title?.takeIf { it.isNotBlank() } ?: chat.title
                                     val synId = "gxu_item::${proj.id}::${chat.convId}"
                                     syntheticChatTargets[synId] = SyntheticChatTarget(
                                         projectId = proj.id,
                                         normConvId = normCid,
-                                        title = chat.title,
+                                        title = displayTitle,
                                         matchedGtgl = matched?.gtgl,
                                     )
                                     val titlePrefix = if (projectChatPaddingActive) PROJECT_CHAT_MARKER else PROJECT_CHAT_INDENT
-                                    val synGtgl = buildGtgl(matched?.gtgl, synId, "$titlePrefix${chat.title}")
+                                    val synGtgl = buildGtgl(matched?.gtgl, synId, "$titlePrefix$displayTitle")
                                     val isChatSelected = matched?.isSelected == true ||
                                         (normCid.isNotEmpty() && normCid == activeConvId)
                                     val isChatRunning = matched?.isRunning == true ||
@@ -1323,6 +1337,42 @@ object NativeRobinHooks {
                             }
                         }
                         highlightedProjectLabels = nextHighlightedLabels
+                        if (pendingTitleUpdates.isNotEmpty()) {
+                            val nowPersistMs = android.os.SystemClock.uptimeMillis()
+                            if (nowPersistMs - lastTitlePersistAtMs >= 3000L) {
+                                lastTitlePersistAtMs = nowPersistMs
+                                val updatesSnapshot = HashMap(pendingTitleUpdates)
+                                mainHandler.post {
+                                    val ctx = appContext ?: return@post
+                                    runCatching {
+                                        val cur = CompanionBridge.loadProjects(ctx)
+                                        val nowWall = System.currentTimeMillis()
+                                        var changed = false
+                                        val nextProjects = cur.projects.map { p ->
+                                            var pChanged = false
+                                            val nextItems = p.items.map { it ->
+                                                val cid = ProjectStoreState.normalizeConvId(it.convId)
+                                                val fresh = updatesSnapshot[cid]
+                                                if (!fresh.isNullOrBlank() && fresh != it.title) {
+                                                    pChanged = true
+                                                    changed = true
+                                                    it.copy(title = fresh)
+                                                } else {
+                                                    it
+                                                }
+                                            }
+                                            if (pChanged) p.copy(items = nextItems, updatedAt = nowWall) else p
+                                        }
+                                        if (changed) {
+                                            val nextState = cur.copy(projects = nextProjects, updatedAt = nowWall)
+                                            CompanionBridge.saveProjects(ctx, nextState)
+                                            cachedProjects = nextState
+                                            lastCacheLoadMs = nowWall
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         val anySectionTemplate = bodyList.firstOrNull { it != null && it.javaClass == ckupClass }
                         val resolvedProjectsTitleResId = resolveResId(
