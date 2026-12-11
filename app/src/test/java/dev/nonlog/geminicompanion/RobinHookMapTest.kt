@@ -122,4 +122,60 @@ class RobinHookMapTest {
         assertEquals("cniy@7f3a12", RobinDexResolver.extractOnLoadMoreToken(sample))
         assertNull(RobinDexResolver.extractOnLoadMoreToken("ThreadsIaScreenV3Args(uiState=cnil@1)"))
     }
+
+    @Test
+    fun detectVanishedThreadIdsHandlesDeletionsWithoutPaginationFalsePositives() {
+        // 1. Standard deletion while paginated (list shrinks by 1)
+        assertEquals(
+            setOf("b"),
+            RobinDexResolver.detectVanishedThreadIds(
+                prevOrderedIds = listOf("a", "b", "c", "d"),
+                curIds = setOf("a", "c", "d"),
+                hasLoaderTail = true,
+            ),
+        )
+        // 2. New chat pushes last item off paginated page -> NOT treated as deleted
+        assertEquals(
+            emptySet<String>(),
+            RobinDexResolver.detectVanishedThreadIds(
+                prevOrderedIds = listOf("a", "b", "c", "d"),
+                curIds = setOf("new1", "a", "b", "c"),
+                hasLoaderTail = true,
+            ),
+        )
+        // 3. Middle deletion with tail backfill while paginated -> still detected
+        assertEquals(
+            setOf("b"),
+            RobinDexResolver.detectVanishedThreadIds(
+                prevOrderedIds = listOf("a", "b", "c", "d"),
+                curIds = setOf("a", "c", "d", "e"),
+                hasLoaderTail = true,
+            ),
+        )
+        // 4. Pagination reset (60 -> 20) -> ignored
+        val prev60 = (1..60).map { "c_$it" }
+        val cur20 = (1..20).map { "c_$it" }.toSet()
+        assertEquals(
+            emptySet<String>(),
+            RobinDexResolver.detectVanishedThreadIds(prev60, cur20, hasLoaderTail = true),
+        )
+        // 5. Account switch race (all IDs replaced) -> ignored
+        assertEquals(
+            emptySet<String>(),
+            RobinDexResolver.detectVanishedThreadIds(
+                prevOrderedIds = listOf("a", "b", "c", "d"),
+                curIds = setOf("x", "y", "z", "w"),
+                hasLoaderTail = false,
+            ),
+        )
+        // 6. Full history loaded (no loader tail) -> tail deletion detected even with concurrent new chat
+        assertEquals(
+            setOf("d"),
+            RobinDexResolver.detectVanishedThreadIds(
+                prevOrderedIds = listOf("a", "b", "c", "d"),
+                curIds = setOf("new1", "a", "b", "c"),
+                hasLoaderTail = false,
+            ),
+        )
+    }
 }

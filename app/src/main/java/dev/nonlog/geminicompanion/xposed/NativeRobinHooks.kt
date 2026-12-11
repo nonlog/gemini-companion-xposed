@@ -121,6 +121,11 @@ object NativeRobinHooks {
     @Volatile
     private var pendingDeleteCandidate: PendingDeleteCandidate? = null
 
+    @Volatile
+    private var lastSeenRecentsOrderedIds: List<String> = emptyList()
+
+    private val recentlyPrunedAtMs = ConcurrentHashMap<String, Long>()
+
     private val sideNavInstalled = AtomicBoolean(false)
     private val composeMenuInstalled = AtomicBoolean(false)
     private val threadSheetInstalled = AtomicBoolean(false)
@@ -679,6 +684,8 @@ object NativeRobinHooks {
         activeConvId = ""
         activeChatTitle = ""
         pendingDeleteCandidate = null
+        lastSeenRecentsOrderedIds = emptyList()
+        recentlyPrunedAtMs.clear()
         lastAutoLoadMoreRecentsSize = -1
         cachedProjects = null
         lastCacheLoadMs = 0L
@@ -1174,6 +1181,7 @@ object NativeRobinHooks {
                         var recentsRealThreadCount = 0
                         var recentsHasLoaderTail = false
                         var recentsCollapsed = false
+                        val seenNormIds = LinkedHashSet<String>()
                         if (recentsHeader != null) {
                             recentsCollapsed = ckupBoolFields.firstOrNull()?.let {
                                 runCatching { it.getBoolean(recentsHeader) }.getOrDefault(false)
@@ -1182,7 +1190,6 @@ object NativeRobinHooks {
                             val recChildren = ckupChildrenField.get(recentsHeader) as? List<Any?> ?: emptyList()
                             recentsTotalSize = recChildren.size
                             recentsHasLoaderTail = recChildren.lastOrNull()?.toString()?.startsWith("Loader(") == true
-                            val seenNormIds = HashSet<String>(recChildren.size)
                             for (child in recChildren) {
                                 if (child != null && child.javaClass == ckuwClass) {
                                     recentsRealThreadCount++
@@ -1236,24 +1243,87 @@ object NativeRobinHooks {
                                         }
                                     }
                                 }
+                                val nowUptime = android.os.SystemClock.uptimeMillis()
                                 val pendingDel = pendingDeleteCandidate
                                 if (pendingDel != null) {
-                                    val ageMs = android.os.SystemClock.uptimeMillis() - pendingDel.requestedAtMs
+                                    val ageMs = nowUptime - pendingDel.requestedAtMs
                                     if (ageMs > 60_000L) {
                                         pendingDeleteCandidate = null
-                                    } else if (!seenNormIds.contains(pendingDel.normConvId)) {
+                                    } else if (
+                                        !seenNormIds.contains(pendingDel.normConvId) &&
+                                        seenNormIds.size >= lastSeenRecentsOrderedIds.size - 3
+                                    ) {
                                         pendingDeleteCandidate = null
                                         knownThreadsByConvId.remove(pendingDel.normConvId)
+                                        recentlyPrunedAtMs[pendingDel.normConvId] = nowUptime
                                         mainHandler.post {
                                             onRemoveThreadFromProject?.invoke(pendingDel.rawThreadId, pendingDel.title)
                                         }
                                     }
                                 }
+                                val vanishedIds = RobinDexResolver.detectVanishedThreadIds(
+                                    prevOrderedIds = lastSeenRecentsOrderedIds,
+                                    curIds = seenNormIds,
+                                    hasLoaderTail = recentsHasLoaderTail,
+                                )
+                                for (vanishedCid in vanishedIds) {
+                                    val lastPruned = recentlyPrunedAtMs[vanishedCid] ?: 0L
+                                    if (nowUptime - lastPruned < 5_000L) continue
+                                    val oldKt = knownThreadsByConvId.remove(vanishedCid)
+                                    val inProject = cachedProjects?.findProjectForChat(
+                                        vanishedCid,
+                                        oldKt?.title.orEmpty(),
+                                    ) != null
+                                    if (inProject) {
+                                        recentlyPrunedAtMs[vanishedCid] = nowUptime
+                                        val rawId = oldKt?.rawThreadId?.takeIf { it.isNotBlank() } ?: vanishedCid
+                                        val title = oldKt?.title.orEmpty()
+                                        xlog(Log.INFO, "Auto-pruned vanished conversation $vanishedCid from Project")
+                                        mainHandler.post {
+                                            onRemoveThreadFromProject?.invoke(rawId, title)
+                                        }
+                                    }
+                                }
+                                lastSeenRecentsOrderedIds = ArrayList(seenNormIds)
                             }
                         }
 
                         val pair = ensureFreshCache() ?: return@runCatching
                         val (settings, projState) = pair
+                        if (!recentsHasLoaderTail && seenNormIds.isNotEmpty() && settings.projectsEnabled) {
+                            val nowWall = System.currentTimeMillis()
+                            val nowUptime = android.os.SystemClock.uptimeMillis()
+                            var totalWithId = 0
+                            var matchedCount = 0
+                            val ghostCandidates = ArrayList<ProjectChatItem>()
+                            for (proj in projState.projects) {
+                                for (chat in proj.items) {
+                                    val normCid = ProjectStoreState.normalizeConvId(chat.convId)
+                                    if (normCid.isEmpty()) continue
+                                    totalWithId++
+                                    if (seenNormIds.contains(normCid)) {
+                                        matchedCount++
+                                    } else if (nowWall - chat.addedAt > 30_000L) {
+                                        ghostCandidates.add(chat)
+                                    }
+                                }
+                            }
+                            // Only prune ghosts when recents clearly belongs to the same account as projState.
+                            val sameAccountVerified = totalWithId <= 3 || matchedCount > 0
+                            if (sameAccountVerified && ghostCandidates.isNotEmpty() && ghostCandidates.size <= 10) {
+                                for (ghost in ghostCandidates) {
+                                    val normCid = ProjectStoreState.normalizeConvId(ghost.convId)
+                                    val lastPruned = recentlyPrunedAtMs[normCid] ?: 0L
+                                    if (nowUptime - lastPruned < 5_000L) continue
+                                    recentlyPrunedAtMs[normCid] = nowUptime
+                                    knownThreadsByConvId.remove(normCid)
+                                    xlog(Log.INFO, "Auto-pruned ghost conversation $normCid from Project (full history loaded)")
+                                    mainHandler.post {
+                                        onRemoveThreadFromProject?.invoke(ghost.convId, ghost.title)
+                                    }
+                                }
+                            }
+                        }
                         if (!settings.enabled || !settings.projectsEnabled) {
                             if (inCkuy !== origCkuy) {
                                 val restoredCkvq = shallowClone(origCkvq)

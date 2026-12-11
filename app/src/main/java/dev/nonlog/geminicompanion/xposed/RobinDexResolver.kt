@@ -262,6 +262,26 @@ object RobinDexResolver {
         return argsToString.substring(valStart, end).trim().takeIf { it.isNotEmpty() }
     }
 
+    fun detectVanishedThreadIds(
+        prevOrderedIds: List<String>,
+        curIds: Set<String>,
+        hasLoaderTail: Boolean,
+        maxVanished: Int = 3,
+    ): Set<String> {
+        if (prevOrderedIds.isEmpty() || curIds.isEmpty()) return emptySet()
+        // Guard against pagination resets (e.g. 60 -> 20 when drawer reopens or refreshes).
+        if (curIds.size < prevOrderedIds.size - maxVanished) return emptySet()
+        val prevSet = prevOrderedIds.toSet()
+        val vanished = prevSet - curIds
+        if (vanished.isEmpty() || vanished.size > maxVanished) return emptySet()
+        if (!hasLoaderTail) return vanished
+        if (curIds.size < prevOrderedIds.size) return vanished
+        val addedCount = (curIds - prevSet).size
+        if (addedCount == 0) return vanished
+        val tailSlice = prevOrderedIds.takeLast(addedCount.coerceAtMost(prevOrderedIds.size)).toSet()
+        return vanished - tailSlice
+    }
+
     fun isRobinEligibleProcess(processName: String): Boolean {
         if (processName.isBlank()) return true
         return processName == "com.google.android.googlequicksearchbox" ||
