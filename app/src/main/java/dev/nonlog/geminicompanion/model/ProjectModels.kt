@@ -301,8 +301,23 @@ data class ProjectStoreState(
                 mutable.add(inc.copy(items = inc.items.filterNot { isChatRemoved(it) }))
             }
         }
+        // Enforce global uniqueness of convId across all folders: if a chat was moved on one
+        // device and still exists in its old folder on another, keep the placement with the newest addedAt.
+        val winnerFolderIdxByConv = HashMap<String, Pair<Int, Long>>()
+        for (fIdx in mutable.indices) {
+            for (it in mutable[fIdx].items) {
+                val prev = winnerFolderIdxByConv[it.convId]
+                if (prev == null || it.addedAt > prev.second) {
+                    winnerFolderIdxByConv[it.convId] = fIdx to it.addedAt
+                }
+            }
+        }
+        val deduplicated = mutable.mapIndexed { fIdx, folder ->
+            val kept = folder.items.filter { it -> winnerFolderIdxByConv[it.convId]?.first == fIdx }
+            if (kept.size == folder.items.size) folder else folder.copy(items = kept)
+        }
         return copy(
-            projects = mutable,
+            projects = deduplicated,
             updatedAt = maxOf(updatedAt, incoming.updatedAt),
             deletedProjects = mergedDeleted,
             removedChats = mergedRemoved,
@@ -345,9 +360,12 @@ data class ProjectStoreState(
                 if (remObj != null) {
                     val keys = remObj.keys()
                     while (keys.hasNext()) {
-                        val k = normalizeConvId(keys.next())
-                        val ts = remObj.optLong(k, 0L)
-                        if (k.isNotEmpty() && ts > 0L) remMap[k] = ts
+                        val rawKey = keys.next() ?: continue
+                        val k = normalizeConvId(rawKey)
+                        val ts = remObj.optLong(rawKey, 0L)
+                        if (k.isNotEmpty() && ts > 0L) {
+                            remMap[k] = maxOf(remMap[k] ?: 0L, ts)
+                        }
                     }
                 }
                 val arr = obj.optJSONArray("projects")

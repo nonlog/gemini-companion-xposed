@@ -14,11 +14,28 @@ data class WebDavSyncResult(
 )
 
 object WebDavSyncClient {
-    fun buildTargetUrl(baseUrl: String, remotePath: String): String {
+    fun buildTargetUrl(baseUrl: String, remotePath: String, accountKey: String = ""): String {
         val cleanBase = baseUrl.trim().trimEnd('/')
         if (cleanBase.isEmpty()) return ""
-        val cleanPath = remotePath.trim().trimStart('/').ifEmpty { "gemini-projects.json" }
-        return "$cleanBase/$cleanPath"
+        val rawPath = remotePath.trim().trimStart('/').ifEmpty { "gemini-projects.json" }
+        val cleanAcct = sanitizeAccountSlug(accountKey)
+        val finalPath = if (cleanAcct.isEmpty()) {
+            rawPath
+        } else {
+            val dotIdx = rawPath.lastIndexOf('.')
+            if (dotIdx > 0) {
+                "${rawPath.substring(0, dotIdx)}.$cleanAcct${rawPath.substring(dotIdx)}"
+            } else {
+                "$rawPath.$cleanAcct"
+            }
+        }
+        return "$cleanBase/$finalPath"
+    }
+
+    fun sanitizeAccountSlug(accountKey: String): String {
+        val clean = accountKey.trim().lowercase(java.util.Locale.US)
+        if (clean.isEmpty()) return ""
+        return clean.replace(Regex("[^a-z0-9._-]"), "_")
     }
 
     fun buildBasicAuthHeader(username: String, password: String): String? {
@@ -34,8 +51,8 @@ object WebDavSyncClient {
      * 2. Merge remote projects into local state
      * 3. PUT merged JSON back to WebDAV
      */
-    fun sync(settings: CompanionSettings, local: ProjectStoreState): WebDavSyncResult {
-        val targetUrl = buildTargetUrl(settings.webdavUrl, settings.webdavPath)
+    fun sync(settings: CompanionSettings, local: ProjectStoreState, accountKey: String = ""): WebDavSyncResult {
+        val targetUrl = buildTargetUrl(settings.webdavUrl, settings.webdavPath, accountKey)
         if (targetUrl.isEmpty()) {
             return WebDavSyncResult(ok = false, message = "WebDAV URL is empty")
         }
@@ -67,7 +84,7 @@ object WebDavSyncClient {
             }
 
             val remote = remoteState
-            val merged = if (remote != null && (remote.projects.isNotEmpty() || remote.deletedProjects.isNotEmpty())) {
+            val merged = if (remote != null && (remote.projects.isNotEmpty() || remote.deletedProjects.isNotEmpty() || remote.removedChats.isNotEmpty())) {
                 local.mergeFrom(remote)
             } else {
                 local

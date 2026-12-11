@@ -178,4 +178,45 @@ class RobinHookMapTest {
             ),
         )
     }
+
+    @Test
+    fun parseTikTokAccountEmailsDecodesAccountDataPbWireFormat() {
+        fun encodeVarint(v: Long): ByteArray {
+            val out = ArrayList<Byte>()
+            var n = v
+            while (true) {
+                if ((n and 0x7FL.inv()) == 0L) {
+                    out.add(n.toByte())
+                    break
+                } else {
+                    out.add(((n and 0x7FL) or 0x80L).toByte())
+                    n = n ushr 7
+                }
+            }
+            return out.toByteArray()
+        }
+
+        fun ldField(fieldNum: Int, payload: ByteArray): ByteArray {
+            val tag = encodeVarint(((fieldNum shl 3) or 2).toLong())
+            val len = encodeVarint(payload.size.toLong())
+            return tag + len + payload
+        }
+
+        fun varintField(fieldNum: Int, value: Long): ByteArray {
+            val tag = encodeVarint(((fieldNum shl 3) or 0).toLong())
+            return tag + encodeVarint(value)
+        }
+
+        val info1 = ldField(1, "111".toByteArray()) + ldField(2, "Alice".toByteArray()) + ldField(3, "Alice@Gmail.com".toByteArray())
+        val rec1 = varintField(1, 2) + ldField(2, info1)
+        val entry1 = varintField(1, 2) + ldField(2, rec1)
+
+        val info2 = ldField(1, "222".toByteArray()) + ldField(2, "Bob".toByteArray()) + ldField(3, "bob.alt@example.com".toByteArray())
+        val rec2 = varintField(1, 47) + ldField(2, info2)
+        val entry2 = varintField(1, 47) + ldField(2, rec2)
+
+        val pb = varintField(1, 90) + ldField(2, entry1) + ldField(2, entry2)
+        val map = RobinDexResolver.parseTikTokAccountEmails(pb)
+        assertEquals(mapOf("2" to "alice@gmail.com", "47" to "bob.alt@example.com"), map)
+    }
 }

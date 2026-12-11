@@ -41,24 +41,17 @@ class CompanionProvider : ContentProvider() {
                 }
             }
             METHOD_GET_PROJECTS -> {
-                val acctId = extras?.getString(KEY_ACCOUNT_ID)
-                val primaryId = prefs.getString(PREF_PRIMARY_ACCOUNT_ID, null)
-                val (jsonKey, tsKey) = resolveProjectKeys(acctId, primaryId)
+                val acctKey = extras?.getString(KEY_ACCOUNT_ID)
+                val (jsonKey, tsKey) = resolveProjectKeys(acctKey)
                 out.putString(KEY_JSON, prefs.getString(jsonKey, ProjectStoreState().toJsonString()))
                 out.putLong(KEY_TIMESTAMP, prefs.getLong(tsKey, 0L))
             }
             METHOD_SET_PROJECTS -> {
                 if (arg != null) {
-                    val acctId = extras?.getString(KEY_ACCOUNT_ID)
-                    var primaryId = prefs.getString(PREF_PRIMARY_ACCOUNT_ID, null)
-                    val editor = prefs.edit()
-                    if (primaryId.isNullOrBlank() && !acctId.isNullOrBlank()) {
-                        primaryId = acctId.trim()
-                        editor.putString(PREF_PRIMARY_ACCOUNT_ID, primaryId)
-                    }
-                    val (jsonKey, tsKey) = resolveProjectKeys(acctId, primaryId)
+                    val acctKey = extras?.getString(KEY_ACCOUNT_ID)
+                    val (jsonKey, tsKey) = resolveProjectKeys(acctKey)
                     val now = extras?.getLong(KEY_TIMESTAMP, 0L)?.takeIf { it > 0L } ?: System.currentTimeMillis()
-                    editor
+                    prefs.edit()
                         .putString(jsonKey, arg)
                         .putLong(tsKey, now)
                         .apply()
@@ -125,12 +118,14 @@ class CompanionProvider : ContentProvider() {
         const val EXTRA_PROCESS = "process"
         const val EXTRA_ACCOUNT_ID = "account_id"
         const val KEY_ACCOUNT_ID = "account_id"
-        const val PREF_PRIMARY_ACCOUNT_ID = "primary_account_id"
 
-        fun resolveProjectKeys(accountId: String?, primaryAccountId: String?): Pair<String, String> {
-            val clean = accountId?.trim().orEmpty()
-            val primary = primaryAccountId?.trim().orEmpty()
-            if (clean.isEmpty() || (primary.isNotEmpty() && clean == primary)) {
+        fun normalizeAccountKey(raw: String?): String {
+            return raw?.trim()?.lowercase(java.util.Locale.US).orEmpty()
+        }
+
+        fun resolveProjectKeys(accountKey: String?): Pair<String, String> {
+            val clean = normalizeAccountKey(accountKey)
+            if (clean.isEmpty()) {
                 return PREF_PROJECTS to PREF_PROJECTS_AT
             }
             return "${PREF_PROJECTS}_acct_$clean" to "${PREF_PROJECTS_AT}_acct_$clean"
@@ -194,13 +189,8 @@ class CompanionSyncReceiver : BroadcastReceiver() {
             }
             CompanionProvider.KIND_PROJECTS -> {
                 val json = intent.getStringExtra(CompanionProvider.EXTRA_JSON) ?: return
-                val acctId = intent.getStringExtra(CompanionProvider.EXTRA_ACCOUNT_ID)
-                var primaryId = prefs.getString(CompanionProvider.PREF_PRIMARY_ACCOUNT_ID, null)
-                if (primaryId.isNullOrBlank() && !acctId.isNullOrBlank()) {
-                    primaryId = acctId.trim()
-                    prefs.edit().putString(CompanionProvider.PREF_PRIMARY_ACCOUNT_ID, primaryId).apply()
-                }
-                val (jsonKey, tsKey) = CompanionProvider.resolveProjectKeys(acctId, primaryId)
+                val acctKey = intent.getStringExtra(CompanionProvider.EXTRA_ACCOUNT_ID)
+                val (jsonKey, tsKey) = CompanionProvider.resolveProjectKeys(acctKey)
                 val curTs = prefs.getLong(tsKey, 0L)
                 if (incomingTs >= curTs) {
                     prefs.edit()
@@ -258,31 +248,52 @@ object CompanionBridge {
     private var lastHeartbeatAtMs: Long = 0L
 
     @Volatile
-    var activeAccountId: String = ""
+    var activeAccountKey: String = ""
         private set
 
-    fun setActiveAccountId(context: Context, accountId: String): Boolean {
-        val clean = accountId.trim()
-        if (clean.isEmpty() || clean == activeAccountId) return false
-        val prefs = context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
-        if (prefs.getString("primary_account_id", null).isNullOrBlank()) {
-            prefs.edit().putString("primary_account_id", clean).apply()
-        }
-        activeAccountId = clean
+    fun setActiveAccountKey(context: Context, accountKey: String): Boolean {
+        val clean = CompanionProvider.normalizeAccountKey(accountKey)
+        if (clean.isEmpty() || clean == activeAccountKey) return false
+        activeAccountKey = clean
         return true
     }
 
-    private fun getPrimaryAccountId(context: Context): String {
-        return context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
-            .getString("primary_account_id", null)
-            ?.trim()
-            .orEmpty()
-    }
-
-    private fun isSecondaryAccount(context: Context, accountId: String): Boolean {
-        if (accountId.isEmpty()) return false
-        val primary = getPrimaryAccountId(context)
-        return primary.isNotEmpty() && accountId != primary
+    /**
+     * One-time overlap-verified migration from legacy unscoped `projects` key to the exact
+     * email-scoped key that actually owns those conversations (zero primary/secondary guessing).
+     */
+    fun maybeMigrateLegacyProjectsByOverlap(context: Context, seenNormIds: Set<String>): Boolean {
+        val acct = activeAccountKey
+        if (acct.isEmpty() || seenNormIds.isEmpty()) return false
+        val localPrefs = context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
+        if (localPrefs.getBoolean("legacy_projects_migrated_v2", false)) return false
+        val scopedKey = "projects_acct_$acct"
+        val existingScoped = localPrefs.getString(scopedKey, null)
+        if (!existingScoped.isNullOrBlank() && ProjectStoreState.fromJsonString(existingScoped).projects.isNotEmpty()) {
+            return false
+        }
+        val legacyRaw = localPrefs.getString("projects", null)
+            ?: runCatching { remotePrefs?.getString(CompanionProvider.PREF_PROJECTS, null) }.getOrNull()
+        if (legacyRaw.isNullOrBlank()) {
+            localPrefs.edit().putBoolean("legacy_projects_migrated_v2", true).apply()
+            return false
+        }
+        val legacyState = ProjectStoreState.fromJsonString(legacyRaw)
+        if (legacyState.projects.isEmpty()) {
+            localPrefs.edit().putBoolean("legacy_projects_migrated_v2", true).apply()
+            return false
+        }
+        val hasOverlap = legacyState.projects.any { proj ->
+            proj.items.any { item ->
+                val cid = ProjectStoreState.normalizeConvId(item.convId)
+                cid.isNotEmpty() && seenNormIds.contains(cid)
+            }
+        }
+        if (!hasOverlap) return false
+        localPrefs.edit().putBoolean("legacy_projects_migrated_v2", true).apply()
+        saveProjects(context, legacyState)
+        android.util.Log.i("GeminiCompanion", "Migrated legacy Projects (${legacyState.projects.size} folders) to email account $acct")
+        return true
     }
 
     fun setRemotePreferences(prefs: android.content.SharedPreferences?) {
@@ -344,6 +355,7 @@ object CompanionBridge {
         remoteTsKey: String,
         localKey: String,
         localTsKey: String,
+        accountKey: String? = null,
     ): String? {
         val localPrefs = context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
         val localRaw = localPrefs.getString(localKey, null)
@@ -367,10 +379,17 @@ object CompanionBridge {
                     if (pushTs != localTs) {
                         localPrefs.edit().putLong(localTsKey, pushTs).apply()
                     }
-                    val prevPushed = lastSyncedBroadcastTs[kind] ?: -1L
+                    val syncDedupKey = if (!accountKey.isNullOrBlank()) "$kind:$accountKey" else kind
+                    val prevPushed = lastSyncedBroadcastTs[syncDedupKey] ?: -1L
                     if (prevPushed != pushTs) {
-                        lastSyncedBroadcastTs[kind] = pushTs
-                        broadcastStateToModule(context, kind, json = localRaw, updatedAt = pushTs)
+                        lastSyncedBroadcastTs[syncDedupKey] = pushTs
+                        broadcastStateToModule(
+                            context,
+                            kind,
+                            json = localRaw,
+                            updatedAt = pushTs,
+                            accountId = accountKey?.takeIf { it.isNotBlank() },
+                        )
                     }
                 }
                 localRaw
@@ -435,13 +454,11 @@ object CompanionBridge {
         return true
     }
 
-    fun loadProjects(context: Context): ProjectStoreState {
-        val acct = activeAccountId
-        val secondary = isSecondaryAccount(context, acct)
-        val localKey = if (secondary) "projects_acct_$acct" else "projects"
-        val localTsKey = if (secondary) "projects_at_acct_$acct" else "projects_at"
-        val remoteKey = if (secondary) "${CompanionProvider.PREF_PROJECTS}_acct_$acct" else CompanionProvider.PREF_PROJECTS
-        val remoteTsKey = if (secondary) "${CompanionProvider.PREF_PROJECTS_AT}_acct_$acct" else CompanionProvider.PREF_PROJECTS_AT
+    fun loadProjects(context: Context, accountKey: String = activeAccountKey): ProjectStoreState {
+        val acct = CompanionProvider.normalizeAccountKey(accountKey)
+        val localKey = if (acct.isNotEmpty()) "projects_acct_$acct" else "projects"
+        val localTsKey = if (acct.isNotEmpty()) "projects_at_acct_$acct" else "projects_at"
+        val (remoteKey, remoteTsKey) = CompanionProvider.resolveProjectKeys(acct)
         val callExtras = if (acct.isNotEmpty()) {
             Bundle().apply { putString(CompanionProvider.KEY_ACCOUNT_ID, acct) }
         } else {
@@ -456,17 +473,17 @@ object CompanionBridge {
                 remoteTsKey = remoteTsKey,
                 localKey = localKey,
                 localTsKey = localTsKey,
+                accountKey = acct,
             )
         return ProjectStoreState.fromJsonString(raw)
     }
 
-    fun saveProjects(context: Context, state: ProjectStoreState) {
+    fun saveProjects(context: Context, state: ProjectStoreState, accountKey: String = activeAccountKey) {
         val json = state.toJsonString()
         val now = System.currentTimeMillis()
-        val acct = activeAccountId
-        val secondary = isSecondaryAccount(context, acct)
-        val localKey = if (secondary) "projects_acct_$acct" else "projects"
-        val localTsKey = if (secondary) "projects_at_acct_$acct" else "projects_at"
+        val acct = CompanionProvider.normalizeAccountKey(accountKey)
+        val localKey = if (acct.isNotEmpty()) "projects_acct_$acct" else "projects"
+        val localTsKey = if (acct.isNotEmpty()) "projects_at_acct_$acct" else "projects_at"
         context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(localKey, json)

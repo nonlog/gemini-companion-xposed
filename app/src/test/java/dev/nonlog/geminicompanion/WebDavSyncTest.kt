@@ -20,6 +20,10 @@ class WebDavSyncTest {
             "https://dav.example.com/gemini-projects.json",
             WebDavSyncClient.buildTargetUrl("https://dav.example.com", ""),
         )
+        assertEquals(
+            "https://dav.example.com/dav/gemini-projects.alice_gmail.com.json",
+            WebDavSyncClient.buildTargetUrl("https://dav.example.com/dav/", "gemini-projects.json", "Alice@Gmail.com"),
+        )
         assertEquals("", WebDavSyncClient.buildTargetUrl("   ", "gemini-projects.json"))
     }
 

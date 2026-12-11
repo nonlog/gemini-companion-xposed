@@ -122,4 +122,28 @@ class ProjectModelsTest {
         val staleClientMerged = s2.mergeFrom(remoteWithTombstone)
         assertEquals(listOf("Windows"), staleClientMerged.projects.map { it.name })
     }
+
+    @Test
+    fun mergeFromDeduplicatesMovedChatsAcrossFoldersAndPreservesPrefixedTombstones() {
+        // Tear Bug #1: chat moved from General -> Android on phone must not exist in both after merge
+        val (base1, gen) = ProjectStoreState().createProject("General")
+        val (base2, andr) = base1.createProject("Android")
+        val webState = base2.assignChat(gen!!.id, "c1", "Chat 1", nowMs = 1_000L)
+        val phoneState = webState.assignChat(andr!!.id, "c1", "Chat 1", nowMs = 2_000L)
+
+        val mergedOnWeb = webState.mergeFrom(phoneState)
+        val mergedOnPhone = phoneState.mergeFrom(webState)
+        assertEquals("Android", mergedOnWeb.findProjectForChat("c1")?.name)
+        assertEquals(0, mergedOnWeb.projects.first { it.name == "General" }.items.size)
+        assertEquals(1, mergedOnWeb.projects.first { it.name == "Android" }.items.size)
+        assertEquals("Android", mergedOnPhone.findProjectForChat("c1")?.name)
+        assertEquals(0, mergedOnPhone.projects.first { it.name == "General" }.items.size)
+
+        // Tear Bug #2: removedChats JSON with c_ prefix must preserve tombstone timestamp
+        val rawWithPrefix = """{"version":1,"projects":[],"removedChats":{"c_c1":5000}}"""
+        val parsed = ProjectStoreState.fromJsonString(rawWithPrefix)
+        assertEquals(5000L, parsed.removedChats["c1"])
+        val afterRemovalMerge = mergedOnWeb.mergeFrom(parsed)
+        assertNull(afterRemovalMerge.findProjectForChat("c1"))
+    }
 }

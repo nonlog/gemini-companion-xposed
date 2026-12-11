@@ -379,22 +379,28 @@ class SidebarProjectsOverlay(
 
     private fun triggerWebDavSync(settings: CompanionSettings, showToast: Boolean) {
         if (!syncInFlight.compareAndSet(false, true)) return
+        val syncAccountKey = CompanionBridge.activeAccountKey
         syncExecutor.execute {
             try {
-                val local = CompanionBridge.loadProjects(activity)
-                val res = WebDavSyncClient.sync(settings, local)
+                val localAtStart = CompanionBridge.loadProjects(activity, syncAccountKey)
+                val res = WebDavSyncClient.sync(settings, localAtStart, syncAccountKey)
                 if (res.ok && res.mergedState != null) {
+                    // Re-read latest local state after HTTP I/O and merge so main-thread
+                    // deletions/moves made while sync was in flight are never overwritten.
+                    val latestLocal = CompanionBridge.loadProjects(activity, syncAccountKey)
+                    val finalState = latestLocal.mergeFrom(res.mergedState)
                     val projectsChanged =
-                        res.mergedState.projects != local.projects ||
-                            res.mergedState.deletedProjects != local.deletedProjects
+                        finalState.projects != latestLocal.projects ||
+                            finalState.deletedProjects != latestLocal.deletedProjects ||
+                            finalState.removedChats != latestLocal.removedChats
                     if (projectsChanged) {
-                        CompanionBridge.saveProjects(activity, res.mergedState)
+                        CompanionBridge.saveProjects(activity, finalState, syncAccountKey)
                     }
                     val latestSettings = CompanionBridge.loadSettings(activity)
                     val updatedSettings = latestSettings.copy(webdavLastSyncAt = System.currentTimeMillis())
                     CompanionBridge.saveSettings(activity, updatedSettings)
                     mainHandler.post {
-                        if (projectsChanged) {
+                        if (projectsChanged && CompanionBridge.activeAccountKey == syncAccountKey) {
                             NativeRobinHooks.notifyStateChanged(activity)
                         }
                         if (showToast) Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show()

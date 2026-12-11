@@ -448,10 +448,38 @@ class GeminiOverlayController(
         }
     }
 
+    @Volatile
+    private var cachedAccountDataMtime: Long = -1L
+
+    @Volatile
+    private var cachedAccountDataLen: Long = -1L
+
+    @Volatile
+    private var cachedAccountEmailMap: Map<String, String> = emptyMap()
+
+    private fun resolveEmailForTikTokAccountId(accountId: String): String {
+        val pbFile = java.io.File(activity.filesDir, "AccountData.pb")
+        if (pbFile.isFile && pbFile.canRead()) {
+            val mtime = pbFile.lastModified()
+            val len = pbFile.length()
+            if (mtime != cachedAccountDataMtime || len != cachedAccountDataLen) {
+                val parsed = runCatching {
+                    RobinDexResolver.parseTikTokAccountEmails(pbFile.readBytes())
+                }.getOrDefault(emptyMap())
+                cachedAccountDataMtime = mtime
+                cachedAccountDataLen = len
+                cachedAccountEmailMap = parsed
+            }
+            cachedAccountEmailMap[accountId]?.takeIf { it.contains('@') }?.let { return it }
+        }
+        return "id:$accountId"
+    }
+
     private fun syncActiveAccount(notifyIfChanged: Boolean) {
         val acctId = detectActiveAccountId() ?: return
-        if (CompanionBridge.setActiveAccountId(activity, acctId) && notifyIfChanged) {
-            NativeRobinHooks.onAccountChanged(activity, acctId)
+        val accountKey = resolveEmailForTikTokAccountId(acctId)
+        if (CompanionBridge.setActiveAccountKey(activity, accountKey) && notifyIfChanged) {
+            NativeRobinHooks.onAccountChanged(activity, accountKey)
         }
     }
 

@@ -235,6 +235,7 @@ object NativeRobinHooks {
     private const val COMPOSE_BLUE_PILL_LIGHT_FG_LONG = 0xFF041E49L shl 32
     private const val DELETE_BTN_WRAPPED_TAG = 0x47585544
     private const val AUTO_LOAD_MORE_TARGET_THREADS = 80
+    private const val AUTO_LOAD_MORE_UNRESOLVED_CAP = 200
     private const val AUTO_LOAD_MORE_COOLDOWN_MS = 1800L
 
     @Volatile
@@ -1288,7 +1289,15 @@ object NativeRobinHooks {
                             }
                         }
 
-                        val pair = ensureFreshCache() ?: return@runCatching
+                        var pair = ensureFreshCache() ?: return@runCatching
+                        if (pair.second.projects.isEmpty() && seenNormIds.isNotEmpty()) {
+                            appContext?.let { hCtx ->
+                                if (CompanionBridge.maybeMigrateLegacyProjectsByOverlap(hCtx, seenNormIds)) {
+                                    refreshCache(hCtx)
+                                    pair = ensureFreshCache() ?: pair
+                                }
+                            }
+                        }
                         val (settings, projState) = pair
                         if (!recentsHasLoaderTail && seenNormIds.isNotEmpty() && settings.projectsEnabled) {
                             val nowWall = System.currentTimeMillis()
@@ -1627,14 +1636,25 @@ object NativeRobinHooks {
                         ckvqUiStateField.set(newCkvq, newCkuy)
 
                         // Auto-prefetch All (recents) next pages when Projects pushes All below initial viewport.
-                        // Reset lastAutoLoadMoreRecentsSize once target is reached so if Gemini later
-                        // resets recents back to page 1 (20 threads), prefetch triggers again cleanly.
-                        if (recentsRealThreadCount >= AUTO_LOAD_MORE_TARGET_THREADS) {
+                        // If any Project still references chats not yet seen in All, keep prefetching up to
+                        // AUTO_LOAD_MORE_UNRESOLVED_CAP so full history is reached and deleted ghost chats prune.
+                        val hasUnresolvedProjectChats = seenNormIds.isNotEmpty() && projState.projects.any { proj ->
+                            proj.items.any { chat ->
+                                val cid = ProjectStoreState.normalizeConvId(chat.convId)
+                                cid.isNotEmpty() && !seenNormIds.contains(cid)
+                            }
+                        }
+                        val effectivePrefetchTarget = if (hasUnresolvedProjectChats) {
+                            AUTO_LOAD_MORE_UNRESOLVED_CAP
+                        } else {
+                            AUTO_LOAD_MORE_TARGET_THREADS
+                        }
+                        if (recentsRealThreadCount >= effectivePrefetchTarget) {
                             lastAutoLoadMoreRecentsSize = -1
                         } else if (recentsHeader != null &&
                             !recentsCollapsed &&
                             recentsHasLoaderTail &&
-                            recentsRealThreadCount in 1 until AUTO_LOAD_MORE_TARGET_THREADS &&
+                            recentsRealThreadCount in 1 until effectivePrefetchTarget &&
                             projectChildren.size > 1
                         ) {
                             val nowMs = android.os.SystemClock.uptimeMillis()

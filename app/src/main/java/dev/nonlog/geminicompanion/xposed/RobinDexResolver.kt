@@ -282,6 +282,142 @@ object RobinDexResolver {
         return vanished - tailSlice
     }
 
+    /**
+     * Parses Google TikTok's `AccountData.pb` protobuf wire bytes into a map of
+     * `accountId (string) -> lowercase email` without any Android or protobuf runtime dependency.
+     *
+     * Wire schema (verified on Google App):
+     * - Top-level repeated field 2 (map entry):
+     *   - field 1 (varint): accountId
+     *   - field 2 (length-delimited): AccountRecord
+     *     - field 1 (varint): accountId
+     *     - field 2 (length-delimited): AccountInfo
+     *       - field 3 (string): email (contains '@')
+     */
+    fun parseTikTokAccountEmails(bytes: ByteArray): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        fun readVarint(buf: ByteArray, start: Int, limit: Int): Pair<Long, Int>? {
+            var pos = start
+            var shift = 0
+            var result = 0L
+            while (pos < limit && shift < 64) {
+                val b = buf[pos++].toInt() and 0xFF
+                result = result or ((b and 0x7F).toLong() shl shift)
+                if ((b and 0x80) == 0) return result to pos
+                shift += 7
+            }
+            return null
+        }
+
+        fun skipField(buf: ByteArray, wireType: Int, pos: Int, limit: Int): Int? = when (wireType) {
+            0 -> readVarint(buf, pos, limit)?.second
+            1 -> if (pos + 8 <= limit) pos + 8 else null
+            2 -> {
+                val (len, next) = readVarint(buf, pos, limit) ?: return null
+                val end = next + len.toInt()
+                if (len < 0 || end > limit) null else end
+            }
+            5 -> if (pos + 4 <= limit) pos + 4 else null
+            else -> null
+        }
+
+        fun extractEmailFromInfo(buf: ByteArray, start: Int, limit: Int): String? {
+            var pos = start
+            while (pos < limit) {
+                val (tag, afterTag) = readVarint(buf, pos, limit) ?: break
+                val fieldNum = (tag ushr 3).toInt()
+                val wireType = (tag and 0x07).toInt()
+                if (fieldNum == 3 && wireType == 2) {
+                    val (len, strStart) = readVarint(buf, afterTag, limit) ?: break
+                    val strEnd = strStart + len.toInt()
+                    if (len >= 0 && strEnd <= limit) {
+                        val s = String(buf, strStart, len.toInt(), Charsets.UTF_8).trim().lowercase(java.util.Locale.US)
+                        if (s.contains('@') && !s.contains(' ')) return s
+                    }
+                    pos = strEnd
+                } else {
+                    pos = skipField(buf, wireType, afterTag, limit) ?: break
+                }
+            }
+            return null
+        }
+
+        fun parseAccountRecord(buf: ByteArray, start: Int, limit: Int): Pair<Long, String>? {
+            var pos = start
+            var acctId: Long? = null
+            var email: String? = null
+            while (pos < limit) {
+                val (tag, afterTag) = readVarint(buf, pos, limit) ?: break
+                val fieldNum = (tag ushr 3).toInt()
+                val wireType = (tag and 0x07).toInt()
+                when {
+                    fieldNum == 1 && wireType == 0 -> {
+                        val (v, next) = readVarint(buf, afterTag, limit) ?: break
+                        acctId = v
+                        pos = next
+                    }
+                    fieldNum == 2 && wireType == 2 -> {
+                        val (len, msgStart) = readVarint(buf, afterTag, limit) ?: break
+                        val msgEnd = msgStart + len.toInt()
+                        if (len >= 0 && msgEnd <= limit) {
+                            email = extractEmailFromInfo(buf, msgStart, msgEnd)
+                        }
+                        pos = msgEnd
+                    }
+                    else -> pos = skipField(buf, wireType, afterTag, limit) ?: break
+                }
+            }
+            val id = acctId ?: return null
+            val em = email ?: return null
+            return id to em
+        }
+
+        var pos = 0
+        val limit = bytes.size
+        while (pos < limit) {
+            val (tag, afterTag) = readVarint(bytes, pos, limit) ?: break
+            val fieldNum = (tag ushr 3).toInt()
+            val wireType = (tag and 0x07).toInt()
+            if (fieldNum == 2 && wireType == 2) {
+                val (entryLen, entryStart) = readVarint(bytes, afterTag, limit) ?: break
+                val entryEnd = entryStart + entryLen.toInt()
+                if (entryLen >= 0 && entryEnd <= limit) {
+                    var ePos = entryStart
+                    var mapKey: Long? = null
+                    while (ePos < entryEnd) {
+                        val (eTag, eAfterTag) = readVarint(bytes, ePos, entryEnd) ?: break
+                        val eField = (eTag ushr 3).toInt()
+                        val eWire = (eTag and 0x07).toInt()
+                        when {
+                            eField == 1 && eWire == 0 -> {
+                                val (k, next) = readVarint(bytes, eAfterTag, entryEnd) ?: break
+                                mapKey = k
+                                ePos = next
+                            }
+                            eField == 2 && eWire == 2 -> {
+                                val (recLen, recStart) = readVarint(bytes, eAfterTag, entryEnd) ?: break
+                                val recEnd = recStart + recLen.toInt()
+                                if (recLen >= 0 && recEnd <= entryEnd) {
+                                    val parsed = parseAccountRecord(bytes, recStart, recEnd)
+                                    if (parsed != null) {
+                                        val keyStr = (mapKey ?: parsed.first).toString()
+                                        out[keyStr] = parsed.second
+                                    }
+                                }
+                                ePos = recEnd
+                            }
+                            else -> ePos = skipField(bytes, eWire, eAfterTag, entryEnd) ?: break
+                        }
+                    }
+                }
+                pos = entryEnd
+            } else {
+                pos = skipField(bytes, wireType, afterTag, limit) ?: break
+            }
+        }
+        return out
+    }
+
     fun isRobinEligibleProcess(processName: String): Boolean {
         if (processName.isBlank()) return true
         return processName == "com.google.android.googlequicksearchbox" ||
