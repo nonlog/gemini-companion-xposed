@@ -288,6 +288,7 @@ class GeminiOverlayController(
     fun attach() {
         if (attached) return
         attached = true
+        syncActiveAccount(notifyIfChanged = false)
         settings = CompanionBridge.loadSettings(activity)
         bindNativeCallbacks()
         NativeRobinHooks.refreshCache(activity)
@@ -320,6 +321,7 @@ class GeminiOverlayController(
         if (now - lastResumeAtMs < 600L) return
         lastResumeAtMs = now
         val prevSettings = settings
+        syncActiveAccount(notifyIfChanged = true)
         settings = CompanionBridge.loadSettings(activity)
         bindNativeCallbacks()
         if (settings != prevSettings) {
@@ -373,6 +375,7 @@ class GeminiOverlayController(
     }
 
     private fun performSync() {
+        syncActiveAccount(notifyIfChanged = true)
         val decor = activity.window?.decorView ?: return
         if (!settings.enabled) {
             quotaOverlay.hide()
@@ -407,6 +410,7 @@ class GeminiOverlayController(
                 "Drawer state changed: open=$drawerOpen nativeSideNav=${NativeRobinHooks.isSideNavHookActive} nodes=${drawerNodes.size}",
             )
             if (drawerOpen) {
+                syncActiveAccount(notifyIfChanged = true)
                 NativeRobinHooks.onDrawerOpened(activity)
                 if (settings.quotaCardEnabled) {
                     NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = false)
@@ -442,5 +446,41 @@ class GeminiOverlayController(
                 }
             }
         }
+    }
+
+    private fun syncActiveAccount(notifyIfChanged: Boolean) {
+        val acctId = detectActiveAccountId() ?: return
+        if (CompanionBridge.setActiveAccountId(activity, acctId) && notifyIfChanged) {
+            NativeRobinHooks.onAccountChanged(activity, acctId)
+        }
+    }
+
+    private fun detectActiveAccountId(): String? {
+        fun extractFromBundle(bundle: Any?): String? {
+            if (bundle !is android.os.Bundle) return null
+            val raw = runCatching { @Suppress("DEPRECATION") bundle.get("TIKTOK_FRAGMENT_ACCOUNT_ID") }.getOrNull()
+                ?: return null
+            val s = raw.toString().trim()
+            return s.takeIf { it.isNotEmpty() && it != "-1" && it != "0" }
+        }
+
+        fun scanFragmentManager(fm: Any?, depth: Int = 0): String? {
+            if (fm == null || depth > 4) return null
+            val frags = runCatching {
+                fm.javaClass.getMethod("getFragments").invoke(fm) as? List<*>
+            }.getOrNull().orEmpty()
+            for (frag in frags.asReversed()) {
+                if (frag == null) continue
+                val args = runCatching { frag.javaClass.getMethod("getArguments").invoke(frag) }.getOrNull()
+                extractFromBundle(args)?.let { return it }
+                val childFm = runCatching { frag.javaClass.getMethod("getChildFragmentManager").invoke(frag) }.getOrNull()
+                scanFragmentManager(childFm, depth + 1)?.let { return it }
+            }
+            return null
+        }
+
+        val sfm = runCatching { activity.javaClass.getMethod("getSupportFragmentManager").invoke(activity) }.getOrNull()
+        scanFragmentManager(sfm)?.let { return it }
+        return extractFromBundle(activity.intent?.extras)
     }
 }

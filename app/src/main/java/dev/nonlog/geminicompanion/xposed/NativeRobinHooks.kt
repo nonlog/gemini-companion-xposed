@@ -111,6 +111,16 @@ object NativeRobinHooks {
         val matchedGtgl: Any?,
     )
 
+    private data class PendingDeleteCandidate(
+        val normConvId: String,
+        val rawThreadId: String,
+        val title: String,
+        val requestedAtMs: Long,
+    )
+
+    @Volatile
+    private var pendingDeleteCandidate: PendingDeleteCandidate? = null
+
     private val sideNavInstalled = AtomicBoolean(false)
     private val composeMenuInstalled = AtomicBoolean(false)
     private val threadSheetInstalled = AtomicBoolean(false)
@@ -659,6 +669,20 @@ object NativeRobinHooks {
 
     fun onDrawerOpened(context: Context? = appContext) {
         lastAutoLoadMoreRecentsSize = -1
+        notifyStateChanged(context)
+    }
+
+    fun onAccountChanged(context: Context? = appContext, accountId: String) {
+        knownThreadsByConvId.clear()
+        knownThreadsByTitle.clear()
+        syntheticChatTargets.clear()
+        activeConvId = ""
+        activeChatTitle = ""
+        pendingDeleteCandidate = null
+        lastAutoLoadMoreRecentsSize = -1
+        cachedProjects = null
+        lastCacheLoadMs = 0L
+        xlog(Log.INFO, "Switched active Gemini account to id=$accountId; reloaded scoped Projects")
         notifyStateChanged(context)
     }
 
@@ -1212,6 +1236,19 @@ object NativeRobinHooks {
                                         }
                                     }
                                 }
+                                val pendingDel = pendingDeleteCandidate
+                                if (pendingDel != null) {
+                                    val ageMs = android.os.SystemClock.uptimeMillis() - pendingDel.requestedAtMs
+                                    if (ageMs > 60_000L) {
+                                        pendingDeleteCandidate = null
+                                    } else if (!seenNormIds.contains(pendingDel.normConvId)) {
+                                        pendingDeleteCandidate = null
+                                        knownThreadsByConvId.remove(pendingDel.normConvId)
+                                        mainHandler.post {
+                                            onRemoveThreadFromProject?.invoke(pendingDel.rawThreadId, pendingDel.title)
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -1646,6 +1683,7 @@ object NativeRobinHooks {
                     val gtgl = chain.getArg(0)
                     val rawE = if (gtgl != null) gtglIdField.get(gtgl) as? String else null
                     if (rawE != null && rawE.startsWith("gxu_item::")) {
+                        pendingDeleteCandidate = null
                         val target = syntheticChatTargets[rawE]
                         if (target != null) {
                             if (target.normConvId.isNotEmpty() && !target.normConvId.startsWith("title:")) {
@@ -2332,8 +2370,20 @@ object NativeRobinHooks {
                             val isDeleteAction = (ckpgArg as? Enum<*>)?.name == "DELETE" ||
                                 ckpgArg.toString().contains("DELETE")
                             if (projectsActive && isDeleteAction) {
-                                mainHandler.post {
-                                    onRemoveThreadFromProject?.invoke(realId, cleanTitle)
+                                val normId = ProjectStoreState.normalizeConvId(realId)
+                                val matchedForDel = knownThreadsByConvId[normId]
+                                    ?: knownThreadsByTitle[cleanTitle.lowercase(Locale.US)]
+                                if (matchedForDel != null) {
+                                    pendingDeleteCandidate = PendingDeleteCandidate(
+                                        normConvId = matchedForDel.normConvId.ifEmpty { normId },
+                                        rawThreadId = realId,
+                                        title = cleanTitle,
+                                        requestedAtMs = android.os.SystemClock.uptimeMillis(),
+                                    )
+                                } else {
+                                    mainHandler.post {
+                                        onRemoveThreadFromProject?.invoke(realId, cleanTitle)
+                                    }
                                 }
                             }
                             if (rawE.startsWith("gxu_item::")) {
@@ -2518,9 +2568,14 @@ object NativeRobinHooks {
                             if (origListener != null) {
                                 deleteBtn.setTag(DELETE_BTN_WRAPPED_TAG, true)
                                 deleteBtn.setOnClickListener { v ->
-                                    mainHandler.post {
-                                        onRemoveThreadFromProject?.invoke(rawId, title)
-                                    }
+                                    val matchedForDel = knownThreadsByConvId[normId]
+                                        ?: knownThreadsByTitle[title.lowercase(Locale.US)]
+                                    pendingDeleteCandidate = PendingDeleteCandidate(
+                                        normConvId = matchedForDel?.normConvId?.ifEmpty { normId } ?: normId,
+                                        rawThreadId = rawId,
+                                        title = title,
+                                        requestedAtMs = android.os.SystemClock.uptimeMillis(),
+                                    )
                                     origListener.onClick(v)
                                 }
                             }
