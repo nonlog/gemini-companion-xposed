@@ -219,8 +219,8 @@ object NativeRobinHooks {
     private const val COMPOSE_BLUE_PILL_LIGHT_LONG = 0xFFD3E3FDL shl 32
     private const val COMPOSE_BLUE_PILL_LIGHT_FG_LONG = 0xFF041E49L shl 32
     private const val DELETE_BTN_WRAPPED_TAG = 0x47585544
-    private const val AUTO_LOAD_MORE_TARGET_THREADS = 35
-    private const val AUTO_LOAD_MORE_COOLDOWN_MS = 2500L
+    private const val AUTO_LOAD_MORE_TARGET_THREADS = 80
+    private const val AUTO_LOAD_MORE_COOLDOWN_MS = 1800L
 
     @Volatile
     private var ckvqOnLoadMoreField: Field? = null
@@ -652,6 +652,11 @@ object NativeRobinHooks {
         cachedSettings = CompanionBridge.loadSettings(ctx)
         cachedProjects = CompanionBridge.loadProjects(ctx)
         lastCacheLoadMs = System.currentTimeMillis()
+    }
+
+    fun onDrawerOpened(context: Context? = appContext) {
+        lastAutoLoadMoreRecentsSize = -1
+        notifyStateChanged(context)
     }
 
     fun notifyStateChanged(context: Context? = appContext) {
@@ -1464,8 +1469,12 @@ object NativeRobinHooks {
                         val newCkvq = shallowClone(origCkvq)
                         ckvqUiStateField.set(newCkvq, newCkuy)
 
-                        // Auto-prefetch All (recents) next page when Projects pushes All below initial viewport
-                        if (recentsHeader != null &&
+                        // Auto-prefetch All (recents) next pages when Projects pushes All below initial viewport.
+                        // Reset lastAutoLoadMoreRecentsSize once target is reached so if Gemini later
+                        // resets recents back to page 1 (20 threads), prefetch triggers again cleanly.
+                        if (recentsRealThreadCount >= AUTO_LOAD_MORE_TARGET_THREADS) {
+                            lastAutoLoadMoreRecentsSize = -1
+                        } else if (recentsHeader != null &&
                             !recentsCollapsed &&
                             recentsHasLoaderTail &&
                             recentsRealThreadCount in 1 until AUTO_LOAD_MORE_TARGET_THREADS &&
@@ -1589,6 +1598,10 @@ object NativeRobinHooks {
                     if (rawE != null && rawE.startsWith("gxu_item::")) {
                         val target = syntheticChatTargets[rawE]
                         if (target != null) {
+                            if (target.normConvId.isNotEmpty() && !target.normConvId.startsWith("title:")) {
+                                activeConvId = target.normConvId
+                                if (target.title.isNotEmpty()) activeChatTitle = target.title
+                            }
                             val matched = target.matchedGtgl
                                 ?: knownThreadsByConvId[target.normConvId]?.gtgl
                                 ?: knownThreadsByTitle[target.title.trim().lowercase(Locale.US)]?.gtgl
@@ -1606,6 +1619,13 @@ object NativeRobinHooks {
                             }
                             mainHandler.post { onUnindexedChatClicked?.invoke(target.title) }
                             return@intercept null
+                        }
+                    } else if (!rawE.isNullOrBlank()) {
+                        val normId = ProjectStoreState.normalizeConvId(rawE)
+                        if (normId.isNotEmpty()) {
+                            activeConvId = normId
+                            val t = (runCatching { gtglTitleField.get(gtgl) as? String }.getOrNull())?.trim().orEmpty()
+                            if (t.isNotEmpty()) activeChatTitle = t
                         }
                     }
                     chain.proceed()

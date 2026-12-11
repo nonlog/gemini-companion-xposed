@@ -407,7 +407,7 @@ class GeminiOverlayController(
                 "Drawer state changed: open=$drawerOpen nativeSideNav=${NativeRobinHooks.isSideNavHookActive} nodes=${drawerNodes.size}",
             )
             if (drawerOpen) {
-                NativeRobinHooks.notifyStateChanged(activity)
+                NativeRobinHooks.onDrawerOpened(activity)
                 if (settings.quotaCardEnabled) {
                     NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = false)
                 }

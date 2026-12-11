@@ -13,8 +13,8 @@ android {
         applicationId = "dev.nonlog.geminicompanion"
         minSdk = 28
         targetSdk = 36
-        versionCode = 1026
-        versionName = "0.10.16"
+        versionCode = 1027
+        versionName = "0.10.17"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
