@@ -604,6 +604,9 @@ object NativeRobinHooks {
     var onMoreNavClicked: (() -> Unit)? = null
 
     @Volatile
+    var onIsActiveChatGenerating: (() -> Boolean)? = null
+
+    @Volatile
     var onActiveThreadChanged: ((convId: String, title: String) -> Unit)? = null
 
     @Volatile
@@ -1218,6 +1221,8 @@ object NativeRobinHooks {
                         val projectChildren = ArrayList<Any>()
                         projectChildren.add(buildQuickLink(newProjectEnum, foundNewChat ?: anyQuickLinkTemplate))
                         val nextHighlightedLabels = HashSet<String>()
+                        val activeChatGenerating = activeConvId.isNotEmpty() &&
+                            runCatching { onIsActiveChatGenerating?.invoke() == true }.getOrDefault(false)
 
                         for (proj in projState.projects) {
                             val label = if (proj.items.isNotEmpty()) {
@@ -1232,7 +1237,8 @@ object NativeRobinHooks {
                                 val normCid = ProjectStoreState.normalizeConvId(chat.convId)
                                 val matched = knownThreadsByConvId[normCid]
                                     ?: knownThreadsByTitle[chat.title.trim().lowercase(Locale.US)]
-                                matched?.isRunning == true
+                                matched?.isRunning == true ||
+                                    (activeChatGenerating && normCid.isNotEmpty() && normCid == activeConvId)
                             }
                             val isProjHighlighted = isProjActive || isProjRunning
                             if (isProjHighlighted) {
@@ -1268,7 +1274,12 @@ object NativeRobinHooks {
                                 val orderedChats = resolvedChats
                                     .sortedWith(
                                         compareBy<Pair<Triple<ProjectChatItem, String, KnownThread?>, Int>>(
-                                            { if (it.first.third?.isRunning == true) 0 else 1 },
+                                            {
+                                                val (_, normCid, matched) = it.first
+                                                val running = matched?.isRunning == true ||
+                                                    (activeChatGenerating && normCid.isNotEmpty() && normCid == activeConvId)
+                                                if (running) 0 else 1
+                                            },
                                             { it.first.third?.recencyRank ?: Int.MAX_VALUE },
                                             { -it.first.first.addedAt },
                                             { it.second },
@@ -1287,7 +1298,8 @@ object NativeRobinHooks {
                                     val synGtgl = buildGtgl(matched?.gtgl, synId, "$titlePrefix${chat.title}")
                                     val isChatSelected = matched?.isSelected == true ||
                                         (normCid.isNotEmpty() && normCid == activeConvId)
-                                    val isChatRunning = matched?.isRunning == true
+                                    val isChatRunning = matched?.isRunning == true ||
+                                        (activeChatGenerating && normCid.isNotEmpty() && normCid == activeConvId)
                                     val isChatHighlighted = isChatSelected || isChatRunning
                                     val chatConvState = if (isChatRunning) 2 else 7
                                     val synThreadItem = matched?.nativeThreadItem?.let { nativeItem ->
@@ -1295,6 +1307,9 @@ object NativeRobinHooks {
                                             shallowClone(nativeItem).also { cloned ->
                                                 ckuwFieldA.setBoolean(cloned, isChatHighlighted)
                                                 ckuwFieldB.set(cloned, synGtgl)
+                                                if (isChatRunning) {
+                                                    ckuwStateField?.setInt(cloned, 2)
+                                                }
                                             }
                                         }.getOrNull()
                                     } ?: ckuwCtor.newInstance(isChatHighlighted, synGtgl, false, chatConvState, false, false)

@@ -52,6 +52,8 @@ class GeminiOverlayController(
     private var lastComposerFocusAtMs: Long = 0L
     private var lastAttachmentsVisible: Boolean = false
     private var cachedAttachmentsViewId: Int = -1
+    private var cachedStopComposeViewId: Int = -1
+    private var cachedStopButtonViewId: Int = -1
 
     private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
         val d = activePreDrawDrawer
@@ -166,6 +168,40 @@ class GeminiOverlayController(
         mainHandler.postDelayed(applyRestore, 120L)
     }
 
+    private fun isActiveChatStopButtonVisible(decor: View): Boolean {
+        if (cachedStopComposeViewId < 0) {
+            cachedStopComposeViewId = decor.resources.getIdentifier(
+                "assistant_robin_stop_icon_button_compose",
+                "id",
+                decor.context.packageName,
+            )
+        }
+        if (cachedStopButtonViewId < 0) {
+            cachedStopButtonViewId = decor.resources.getIdentifier(
+                "assistant_robin_stop_icon_button",
+                "id",
+                decor.context.packageName,
+            )
+        }
+        val composeId = cachedStopComposeViewId
+        val btnId = cachedStopButtonViewId
+        if (composeId == 0 && btnId == 0) return false
+        val queue = ArrayDeque<View>()
+        queue.add(decor)
+        while (queue.isNotEmpty()) {
+            val v = queue.removeFirst()
+            if ((composeId != 0 && v.id == composeId) || (btnId != 0 && v.id == btnId)) {
+                if (v.isAttachedToWindow && v.visibility == View.VISIBLE && v.width > 0 && v.height > 0 && v.alpha > 0.05f) {
+                    return true
+                }
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) queue.add(v.getChildAt(i))
+            }
+        }
+        return false
+    }
+
     private val syncRunnable = Runnable {
         syncPending = false
         if (!destroyed && !activity.isFinishing) {
@@ -242,6 +278,10 @@ class GeminiOverlayController(
             } else {
                 false
             }
+        }
+        NativeRobinHooks.onIsActiveChatGenerating = {
+            val decor = activity.window?.decorView
+            decor != null && !destroyed && isActiveChatStopButtonVisible(decor)
         }
     }
 
@@ -367,6 +407,7 @@ class GeminiOverlayController(
                 "Drawer state changed: open=$drawerOpen nativeSideNav=${NativeRobinHooks.isSideNavHookActive} nodes=${drawerNodes.size}",
             )
             if (drawerOpen) {
+                NativeRobinHooks.notifyStateChanged(activity)
                 if (settings.quotaCardEnabled) {
                     NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = false)
                 }
