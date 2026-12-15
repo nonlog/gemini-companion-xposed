@@ -294,8 +294,19 @@ object RobinDexResolver {
      *     - field 2 (length-delimited): AccountInfo
      *       - field 3 (string): email (contains '@')
      */
-    fun parseTikTokAccountEmails(bytes: ByteArray): Map<String, String> {
-        val out = LinkedHashMap<String, String>()
+    data class TikTokAccountDirectory(
+        val emailById: Map<String, String> = emptyMap(),
+        val emailByName: Map<String, String> = emptyMap(),
+    )
+
+    fun parseTikTokAccountEmails(bytes: ByteArray): Map<String, String> =
+        parseTikTokAccountDirectory(bytes).emailById
+
+    fun parseTikTokAccountDirectory(bytes: ByteArray): TikTokAccountDirectory {
+        val emailById = LinkedHashMap<String, String>()
+        val emailByName = LinkedHashMap<String, String>()
+        val ambiguousNames = HashSet<String>()
+
         fun readVarint(buf: ByteArray, start: Int, limit: Int): Pair<Long, Int>? {
             var pos = start
             var shift = 0
@@ -321,31 +332,49 @@ object RobinDexResolver {
             else -> null
         }
 
-        fun extractEmailFromInfo(buf: ByteArray, start: Int, limit: Int): String? {
+        fun extractAccountInfo(buf: ByteArray, start: Int, limit: Int): Pair<String?, List<String>> {
             var pos = start
+            var email: String? = null
+            val names = ArrayList<String>()
             while (pos < limit) {
                 val (tag, afterTag) = readVarint(buf, pos, limit) ?: break
                 val fieldNum = (tag ushr 3).toInt()
                 val wireType = (tag and 0x07).toInt()
-                if (fieldNum == 3 && wireType == 2) {
+                if (wireType == 2) {
                     val (len, strStart) = readVarint(buf, afterTag, limit) ?: break
                     val strEnd = strStart + len.toInt()
                     if (len >= 0 && strEnd <= limit) {
-                        val s = String(buf, strStart, len.toInt(), Charsets.UTF_8).trim().lowercase(java.util.Locale.US)
-                        if (s.contains('@') && !s.contains(' ')) return s
+                        val raw = String(buf, strStart, len.toInt(), Charsets.UTF_8).trim()
+                        if (raw.isNotEmpty() && !raw.any { it.code < 0x20 }) {
+                            val lower = raw.lowercase(java.util.Locale.US)
+                            if (lower.contains('@') && !lower.contains(' ')) {
+                                if (fieldNum == 3 || email == null) email = lower
+                            } else if (
+                                !lower.startsWith("http://") &&
+                                !lower.startsWith("https://") &&
+                                lower != "google" &&
+                                lower != "pseudonymous" &&
+                                lower != "incognito" &&
+                                !lower.startsWith("(") &&
+                                !lower.all { it.isDigit() }
+                            ) {
+                                names.add(lower)
+                            }
+                        }
                     }
                     pos = strEnd
                 } else {
                     pos = skipField(buf, wireType, afterTag, limit) ?: break
                 }
             }
-            return null
+            return email to names
         }
 
-        fun parseAccountRecord(buf: ByteArray, start: Int, limit: Int): Pair<Long, String>? {
+        fun parseAccountRecord(buf: ByteArray, start: Int, limit: Int): Triple<Long, String, List<String>>? {
             var pos = start
             var acctId: Long? = null
             var email: String? = null
+            var names: List<String> = emptyList()
             while (pos < limit) {
                 val (tag, afterTag) = readVarint(buf, pos, limit) ?: break
                 val fieldNum = (tag ushr 3).toInt()
@@ -360,7 +389,9 @@ object RobinDexResolver {
                         val (len, msgStart) = readVarint(buf, afterTag, limit) ?: break
                         val msgEnd = msgStart + len.toInt()
                         if (len >= 0 && msgEnd <= limit) {
-                            email = extractEmailFromInfo(buf, msgStart, msgEnd)
+                            val (em, ns) = extractAccountInfo(buf, msgStart, msgEnd)
+                            email = em
+                            names = ns
                         }
                         pos = msgEnd
                     }
@@ -369,7 +400,7 @@ object RobinDexResolver {
             }
             val id = acctId ?: return null
             val em = email ?: return null
-            return id to em
+            return Triple(id, em, names)
         }
 
         var pos = 0
@@ -401,7 +432,17 @@ object RobinDexResolver {
                                     val parsed = parseAccountRecord(bytes, recStart, recEnd)
                                     if (parsed != null) {
                                         val keyStr = (mapKey ?: parsed.first).toString()
-                                        out[keyStr] = parsed.second
+                                        emailById[keyStr] = parsed.second
+                                        emailByName[parsed.second] = parsed.second
+                                        for (n in parsed.third) {
+                                            val existing = emailByName[n]
+                                            if (existing == null && !ambiguousNames.contains(n)) {
+                                                emailByName[n] = parsed.second
+                                            } else if (existing != null && existing != parsed.second) {
+                                                emailByName.remove(n)
+                                                ambiguousNames.add(n)
+                                            }
+                                        }
                                     }
                                 }
                                 ePos = recEnd
@@ -415,7 +456,7 @@ object RobinDexResolver {
                 pos = skipField(bytes, wireType, afterTag, limit) ?: break
             }
         }
-        return out
+        return TikTokAccountDirectory(emailById = emailById, emailByName = emailByName)
     }
 
     fun isRobinEligibleProcess(processName: String): Boolean {

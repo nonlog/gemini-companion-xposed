@@ -422,7 +422,7 @@ object GeminiSheetHelper {
         decor.addView(overlayContainer)
         overlayContainer.bringToFront()
         overlayContainer.requestApplyInsets()
-        if (overlayContainer.isFocusableInTouchMode) overlayContainer.requestFocus()
+        if (overlayContainer.isFocusableInTouchMode && !hasEditTextChild(body)) overlayContainer.requestFocus()
 
         ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 210L

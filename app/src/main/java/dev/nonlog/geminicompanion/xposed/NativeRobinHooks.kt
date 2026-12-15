@@ -198,6 +198,10 @@ object NativeRobinHooks {
         private set
 
     @Volatile
+    var footerAccountEmail: String = ""
+        private set
+
+    @Volatile
     var footerTierLabel: String = ""
         private set
 
@@ -641,6 +645,12 @@ object NativeRobinHooks {
 
     @Volatile
     var onPendingNewChatAssigned: ((projectId: String, projectName: String, convId: String, title: String) -> Unit)? = null
+
+    @Volatile
+    var onFooterAccountObserved: ((email: String, displayName: String) -> Unit)? = null
+
+    @Volatile
+    var onProjectsMigrated: (() -> Unit)? = null
 
     @Volatile
     var onQuotaCaptured: ((QuotaSnapshot) -> Unit)? = null
@@ -1206,7 +1216,21 @@ object NativeRobinHooks {
                             val footerList = ckuyFooterField.get(origCkuy) as? List<Any?>
                             footerList?.firstOrNull { it != null && it.javaClass == ckurClass }?.let { ckur ->
                                 footerTierLabel = (ckurStringFields[0].get(ckur) as? String).orEmpty().trim()
-                                footerAccountName = (ckurStringFields[1].get(ckur) as? String).orEmpty().trim()
+                                val nextName = (ckurStringFields[1].get(ckur) as? String).orEmpty().trim()
+                                var nextEmail = ""
+                                for (sf in ckurStringFields) {
+                                    val s = (sf.get(ckur) as? String).orEmpty().trim()
+                                    if (s.contains('@') && !s.contains(' ')) {
+                                        nextEmail = s.lowercase(Locale.US)
+                                        break
+                                    }
+                                }
+                                val changed = nextName != footerAccountName || nextEmail != footerAccountEmail
+                                footerAccountName = nextName
+                                if (nextEmail.isNotEmpty()) footerAccountEmail = nextEmail
+                                if (changed || CompanionBridge.activeAccountKey.isEmpty()) {
+                                    onFooterAccountObserved?.invoke(footerAccountEmail, footerAccountName)
+                                }
                             }
                         }
 
@@ -1369,6 +1393,7 @@ object NativeRobinHooks {
                                 if (CompanionBridge.maybeMigrateLegacyProjectsByOverlap(hCtx, seenNormIds)) {
                                     refreshCache(hCtx)
                                     pair = ensureFreshCache() ?: pair
+                                    mainHandler.post { onProjectsMigrated?.invoke() }
                                 }
                             }
                         }

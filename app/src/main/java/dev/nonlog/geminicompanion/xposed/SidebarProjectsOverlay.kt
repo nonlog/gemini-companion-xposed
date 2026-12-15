@@ -13,7 +13,10 @@ import android.os.Looper
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -46,6 +49,7 @@ class SidebarProjectsOverlay(
 ) {
     private val syncExecutor = Executors.newSingleThreadExecutor()
     private val syncInFlight = AtomicBoolean(false)
+    private val syncQueued = AtomicBoolean(false)
 
     private var cachedDrawerContainer: ViewGroup? = null
     private var latestSidebarTitles: List<String> = emptyList()
@@ -361,13 +365,25 @@ class SidebarProjectsOverlay(
         triggerWebDavSync(settings, showToast = false)
     }
 
+    fun triggerSyncIfConfigured() {
+        val settings = CompanionBridge.loadSettings(activity)
+        if (settings.hasValidWebDav && settings.webdavAutoSync) {
+            triggerWebDavSync(settings, showToast = false)
+        }
+    }
+
     private fun triggerWebDavSync(settings: CompanionSettings, showToast: Boolean) {
-        if (!syncInFlight.compareAndSet(false, true)) return
+        if (!syncInFlight.compareAndSet(false, true)) {
+            syncQueued.set(true)
+            return
+        }
         val syncAccountKey = CompanionBridge.activeAccountKey
+        val targetUrl = WebDavSyncClient.buildTargetUrl(settings.webdavUrl, settings.webdavPath, syncAccountKey)
         syncExecutor.execute {
             try {
                 val localAtStart = CompanionBridge.loadProjects(activity, syncAccountKey)
                 val res = WebDavSyncClient.sync(settings, localAtStart, syncAccountKey)
+                android.util.Log.i("GeminiCompanion", "WebDAV sync ($targetUrl, acct='$syncAccountKey'): ok=${res.ok} msg=${res.message}")
                 if (res.ok && res.mergedState != null) {
                     // Re-read latest local state after HTTP I/O and merge so main-thread
                     // deletions/moves made while sync was in flight are never overwritten.
@@ -396,6 +412,12 @@ class SidebarProjectsOverlay(
                 }
             } finally {
                 syncInFlight.set(false)
+                if (syncQueued.compareAndSet(true, false)) {
+                    val latest = CompanionBridge.loadSettings(activity)
+                    if (latest.hasValidWebDav && latest.webdavAutoSync) {
+                        triggerWebDavSync(latest, showToast = false)
+                    }
+                }
             }
         }
     }
@@ -672,13 +694,53 @@ class SidebarProjectsOverlay(
             title = if (existing == null) "New project" else "Edit project",
             subtitle = if (pendingAssignChat != null) "Will move '${pendingAssignChat.second}' into this project" else null,
         ) { sheet, body, p ->
+            var pickerExpanded = false
+
+            val inputRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(14f) }
+            }
+
+            val iconTriggerIv = ImageView(activity).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                layoutParams = FrameLayout.LayoutParams(dp(22f), dp(22f), Gravity.CENTER)
+            }
+            val iconTriggerBtn = FrameLayout(activity).apply {
+                isClickable = true
+                isFocusable = true
+                contentDescription = "Choose icon"
+                layoutParams = LinearLayout.LayoutParams(dp(48f), dp(48f)).apply {
+                    marginEnd = dp(10f)
+                }
+                addView(iconTriggerIv)
+            }
+
             val input = GeminiSheetHelper.makeOutlinedInput(
                 activity,
                 "Project name",
                 existing?.name.orEmpty(),
                 p,
-            )
-            body.addView(input)
+            ).apply {
+                imeOptions = EditorInfo.IME_ACTION_DONE
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            inputRow.addView(iconTriggerBtn)
+            inputRow.addView(input)
+            body.addView(inputRow)
+
+            val iconPickerContainer = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(12f) }
+            }
 
             val selectedLabelTv = TextView(activity).apply {
                 val spec = ProjectIconCatalog.specFor(selectedIconKey)
@@ -688,22 +750,31 @@ class SidebarProjectsOverlay(
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = dp(2f); bottomMargin = dp(10f) }
+                ).apply { bottomMargin = dp(8f) }
             }
-            body.addView(selectedLabelTv)
+            iconPickerContainer.addView(selectedLabelTv)
 
             val gridContainer = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = dp(14f) }
+                )
             }
 
             data class CellHolder(val key: String, val label: String, val cell: FrameLayout, val iv: ImageView)
             val cells = ArrayList<CellHolder>(ProjectIconCatalog.ALL.size)
 
-            fun refreshGridSelection() {
+            fun refreshIconUi() {
+                val spec = ProjectIconCatalog.specFor(selectedIconKey)
+                val triggerDrawable = ProjectIconCatalog.createDrawable(activity, spec.key, spec.fallbackGtanId, sizeDp = 22f)
+                triggerDrawable.setTint(if (pickerExpanded) p.onPrimaryContainer else p.textPrimary)
+                iconTriggerIv.setImageDrawable(triggerDrawable)
+                iconTriggerBtn.background = GradientDrawable().apply {
+                    setColor(if (pickerExpanded) p.primaryContainer else p.surfaceContainer)
+                    cornerRadius = dp(14f).toFloat()
+                    setStroke(dp(if (pickerExpanded) 1.5f else 1f), if (pickerExpanded) p.primary else p.outlineSubtle)
+                }
                 for (h in cells) {
                     val active = h.key == selectedIconKey
                     if (active) selectedLabelTv.text = "Icon · ${h.label}"
@@ -717,6 +788,33 @@ class SidebarProjectsOverlay(
                             setStroke(dp(1f), p.outlineSubtle)
                         }
                     }
+                }
+            }
+
+            fun showKeyboardForInput() {
+                runCatching {
+                    input.requestFocus()
+                    input.setSelection(input.text?.length ?: 0)
+                    val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+
+            fun hideKeyboard() {
+                runCatching {
+                    val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.hideSoftInputFromWindow(input.windowToken, 0)
+                }
+            }
+
+            iconTriggerBtn.setOnClickListener {
+                pickerExpanded = !pickerExpanded
+                iconPickerContainer.visibility = if (pickerExpanded) View.VISIBLE else View.GONE
+                refreshIconUi()
+                if (pickerExpanded) {
+                    hideKeyboard()
+                } else {
+                    showKeyboardForInput()
                 }
             }
 
@@ -751,7 +849,10 @@ class SidebarProjectsOverlay(
                             addView(iv)
                             setOnClickListener {
                                 selectedIconKey = spec.key
-                                refreshGridSelection()
+                                pickerExpanded = false
+                                iconPickerContainer.visibility = View.GONE
+                                refreshIconUi()
+                                showKeyboardForInput()
                             }
                         }
                         cells.add(CellHolder(spec.key, spec.label, cell, iv))
@@ -767,8 +868,41 @@ class SidebarProjectsOverlay(
                 }
                 gridContainer.addView(row)
             }
-            refreshGridSelection()
-            body.addView(gridContainer)
+            iconPickerContainer.addView(gridContainer)
+            refreshIconUi()
+            body.addView(iconPickerContainer)
+
+            fun submitProject() {
+                val name = input.text?.toString()?.trim().orEmpty()
+                if (name.isEmpty()) {
+                    showKeyboardForInput()
+                    return
+                }
+                val spec = ProjectIconCatalog.specFor(selectedIconKey)
+                val cur = CompanionBridge.loadProjects(activity)
+                val next = if (existing == null) {
+                    val (st, created) = cur.createProject(name, selectedColor, spec.fallbackGtanId, spec.key)
+                    if (created != null && pendingAssignChat != null) {
+                        st.assignChat(created.id, pendingAssignChat.first.ifEmpty { null }, pendingAssignChat.second)
+                    } else {
+                        st
+                    }
+                } else {
+                    cur.updateProject(existing.id, name = name, color = selectedColor, iconId = spec.fallbackGtanId, icon = spec.key)
+                }
+                CompanionBridge.saveProjects(activity, next)
+                notifyProjectsMutated(triggerSync = true)
+                sheet.dismiss()
+            }
+
+            input.setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    submitProject()
+                    true
+                } else {
+                    false
+                }
+            }
 
             val btnRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -786,25 +920,14 @@ class SidebarProjectsOverlay(
             }
 
             btnRow.addView(GeminiSheetHelper.makePillButton(activity, if (existing == null) "Create" else "Save", p, primary = true) {
-                val name = input.text?.toString()?.trim().orEmpty()
-                if (name.isEmpty()) return@makePillButton
-                val spec = ProjectIconCatalog.specFor(selectedIconKey)
-                val cur = CompanionBridge.loadProjects(activity)
-                val next = if (existing == null) {
-                    val (st, created) = cur.createProject(name, selectedColor, spec.fallbackGtanId, spec.key)
-                    if (created != null && pendingAssignChat != null) {
-                        st.assignChat(created.id, pendingAssignChat.first.ifEmpty { null }, pendingAssignChat.second)
-                    } else {
-                        st
-                    }
-                } else {
-                    cur.updateProject(existing.id, name = name, color = selectedColor, iconId = spec.fallbackGtanId, icon = spec.key)
-                }
-                CompanionBridge.saveProjects(activity, next)
-                notifyProjectsMutated(triggerSync = true)
-                sheet.dismiss()
+                submitProject()
             }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
             body.addView(btnRow)
+
+            input.post { showKeyboardForInput() }
+            mainHandler.postDelayed({
+                if (input.isAttachedToWindow && !pickerExpanded) showKeyboardForInput()
+            }, 140L)
         }
     }
 }

@@ -270,6 +270,16 @@ class GeminiOverlayController(
                 projectsOverlay.onPendingNewChatAssigned(projectName)
             }
         }
+        NativeRobinHooks.onFooterAccountObserved = { _, _ ->
+            if (!destroyed && !activity.isFinishing) {
+                syncActiveAccount(notifyIfChanged = true)
+            }
+        }
+        NativeRobinHooks.onProjectsMigrated = {
+            if (!destroyed && !activity.isFinishing) {
+                projectsOverlay.triggerSyncIfConfigured()
+            }
+        }
         NativeRobinHooks.onQuotaCaptured = { snap ->
             if (!destroyed && !activity.isFinishing) {
                 quotaOverlay.onQuotaUpdated(snap)
@@ -460,31 +470,56 @@ class GeminiOverlayController(
     private var cachedAccountDataLen: Long = -1L
 
     @Volatile
-    private var cachedAccountEmailMap: Map<String, String> = emptyMap()
+    private var cachedAccountDir: RobinDexResolver.TikTokAccountDirectory = RobinDexResolver.TikTokAccountDirectory()
 
-    private fun resolveEmailForTikTokAccountId(accountId: String): String {
+    private fun loadAccountDirectory(): RobinDexResolver.TikTokAccountDirectory {
         val pbFile = java.io.File(activity.filesDir, "AccountData.pb")
         if (pbFile.isFile && pbFile.canRead()) {
             val mtime = pbFile.lastModified()
             val len = pbFile.length()
             if (mtime != cachedAccountDataMtime || len != cachedAccountDataLen) {
                 val parsed = runCatching {
-                    RobinDexResolver.parseTikTokAccountEmails(pbFile.readBytes())
-                }.getOrDefault(emptyMap())
+                    RobinDexResolver.parseTikTokAccountDirectory(pbFile.readBytes())
+                }.getOrDefault(RobinDexResolver.TikTokAccountDirectory())
                 cachedAccountDataMtime = mtime
                 cachedAccountDataLen = len
-                cachedAccountEmailMap = parsed
+                cachedAccountDir = parsed
             }
-            cachedAccountEmailMap[accountId]?.takeIf { it.contains('@') }?.let { return it }
         }
-        return "id:$accountId"
+        return cachedAccountDir
+    }
+
+    private fun resolveActiveAccountKey(): String? {
+        val directEmail = NativeRobinHooks.footerAccountEmail.trim().lowercase(java.util.Locale.US)
+        if (directEmail.contains('@') && !directEmail.contains(' ')) return directEmail
+
+        val dir = loadAccountDirectory()
+        val acctId = detectActiveAccountId()
+        if (!acctId.isNullOrEmpty()) {
+            dir.emailById[acctId]?.takeIf { it.contains('@') }?.let { return it }
+        }
+
+        val displayName = NativeRobinHooks.footerAccountName.trim().lowercase(java.util.Locale.US)
+        if (displayName.isNotEmpty()) {
+            if (displayName.contains('@') && !displayName.contains(' ')) return displayName
+            dir.emailByName[displayName]?.takeIf { it.contains('@') }?.let { return it }
+        }
+
+        return acctId?.let { "id:$it" }
     }
 
     private fun syncActiveAccount(notifyIfChanged: Boolean) {
-        val acctId = detectActiveAccountId() ?: return
-        val accountKey = resolveEmailForTikTokAccountId(acctId)
-        if (CompanionBridge.setActiveAccountKey(activity, accountKey) && notifyIfChanged) {
-            NativeRobinHooks.onAccountChanged(activity, accountKey)
+        val accountKey = resolveActiveAccountKey() ?: return
+        if (CompanionBridge.setActiveAccountKey(activity, accountKey)) {
+            android.util.Log.i("GeminiCompanion", "Resolved active Gemini account key: $accountKey")
+            if (notifyIfChanged) {
+                NativeRobinHooks.onAccountChanged(activity, accountKey)
+                mainHandler.post {
+                    if (!destroyed && !activity.isFinishing) {
+                        projectsOverlay.triggerSyncIfConfigured()
+                    }
+                }
+            }
         }
     }
 
