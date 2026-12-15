@@ -265,6 +265,11 @@ class GeminiOverlayController(
                 projectsOverlay.onActiveThreadChanged(convId, title)
             }
         }
+        NativeRobinHooks.onPendingNewChatAssigned = { _, projectName, _, _ ->
+            if (!destroyed && !activity.isFinishing) {
+                projectsOverlay.onPendingNewChatAssigned(projectName)
+            }
+        }
         NativeRobinHooks.onQuotaCaptured = { snap ->
             if (!destroyed && !activity.isFinishing) {
                 quotaOverlay.onQuotaUpdated(snap)

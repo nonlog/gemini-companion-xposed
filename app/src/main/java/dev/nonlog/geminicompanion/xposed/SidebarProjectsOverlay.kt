@@ -52,9 +52,6 @@ class SidebarProjectsOverlay(
     private var latestCurrentChatTitle: String = ""
     private var latestCurrentConvId: String = ""
     private var lastAutoSyncAt: Long = 0L
-    private var pendingNewChatProjectId: String? = null
-    private var pendingNewChatFromConvId: String = ""
-    private var pendingNewChatAt: Long = 0L
 
     private fun lumiIcon(vararg names: String) = ProjectIconCatalog.resolveNamedHostDrawable(activity, *names)
 
@@ -65,22 +62,11 @@ class SidebarProjectsOverlay(
 
     fun onActiveThreadChanged(convId: String, title: String) {
         updateCurrentChatContext(convId, title)
-        maybeAssignPendingNewChat()
     }
 
-    private fun maybeAssignPendingNewChat() {
-        val targetProjId = pendingNewChatProjectId ?: return
-        if (System.currentTimeMillis() - pendingNewChatAt > 10 * 60_000L) {
-            pendingNewChatProjectId = null
-            return
-        }
-        if (latestCurrentConvId.isNotBlank() && latestCurrentConvId != pendingNewChatFromConvId) {
-            pendingNewChatProjectId = null
-            val updated = CompanionBridge.loadProjects(activity)
-                .assignChat(targetProjId, latestCurrentConvId, latestCurrentChatTitle.ifBlank { "New chat" })
-            CompanionBridge.saveProjects(activity, updated)
-            notifyProjectsMutated(triggerSync = true)
-        }
+    fun onPendingNewChatAssigned(projectName: String) {
+        notifyProjectsMutated(triggerSync = true)
+        Toast.makeText(activity, "Saved to $projectName", Toast.LENGTH_SHORT).show()
     }
 
     fun attachOrUpdate(
@@ -104,8 +90,6 @@ class SidebarProjectsOverlay(
         if (NativeRobinHooks.activeChatTitle.isNotBlank()) {
             latestCurrentChatTitle = NativeRobinHooks.activeChatTitle
         }
-
-        maybeAssignPendingNewChat()
 
         maybeAutoSyncWebDav(settings)
     }
@@ -435,9 +419,7 @@ class SidebarProjectsOverlay(
     }
 
     private fun startNewChatInProject(proj: ProjectFolder) {
-        pendingNewChatProjectId = proj.id
-        pendingNewChatFromConvId = NativeRobinHooks.activeConvId
-        pendingNewChatAt = System.currentTimeMillis()
+        NativeRobinHooks.armPendingNewChatForProject(proj.id, proj.name)
         val clicked = NativeRobinHooks.triggerNativeNewChat() ||
             UiNodeInspector.clickSidebarChatByTitle(cachedDrawerContainer, "Chat") ||
             UiNodeInspector.clickSidebarChatByTitle(cachedDrawerContainer, "New chat") ||

@@ -118,8 +118,19 @@ object NativeRobinHooks {
         val requestedAtMs: Long,
     )
 
+    private data class PendingNewChatTarget(
+        val projectId: String,
+        val projectName: String,
+        val fromConvId: String,
+        val existingConvIds: Set<String>,
+        val armedAtMs: Long,
+    )
+
     @Volatile
     private var pendingDeleteCandidate: PendingDeleteCandidate? = null
+
+    @Volatile
+    private var pendingNewChatTarget: PendingNewChatTarget? = null
 
     @Volatile
     private var lastSeenRecentsOrderedIds: List<String> = emptyList()
@@ -629,6 +640,9 @@ object NativeRobinHooks {
     var onActiveThreadChanged: ((convId: String, title: String) -> Unit)? = null
 
     @Volatile
+    var onPendingNewChatAssigned: ((projectId: String, projectName: String, convId: String, title: String) -> Unit)? = null
+
+    @Volatile
     var onQuotaCaptured: ((QuotaSnapshot) -> Unit)? = null
 
     @Volatile
@@ -678,6 +692,26 @@ object NativeRobinHooks {
         notifyStateChanged(context)
     }
 
+    fun armPendingNewChatForProject(projectId: String, projectName: String) {
+        val baseline = HashSet<String>(knownThreadsByConvId.size + lastSeenRecentsOrderedIds.size)
+        baseline.addAll(knownThreadsByConvId.keys)
+        baseline.addAll(lastSeenRecentsOrderedIds)
+        val fromId = activeConvId
+        activeConvId = ""
+        activeChatTitle = ""
+        pendingNewChatTarget = PendingNewChatTarget(
+            projectId = projectId,
+            projectName = projectName,
+            fromConvId = fromId,
+            existingConvIds = baseline,
+            armedAtMs = System.currentTimeMillis(),
+        )
+        xlog(
+            Log.INFO,
+            "Armed pending new chat for project '$projectName' ($projectId) with ${baseline.size} baseline threads (from='$fromId')",
+        )
+    }
+
     fun onAccountChanged(context: Context? = appContext, accountId: String) {
         knownThreadsByConvId.clear()
         knownThreadsByTitle.clear()
@@ -685,6 +719,7 @@ object NativeRobinHooks {
         activeConvId = ""
         activeChatTitle = ""
         pendingDeleteCandidate = null
+        pendingNewChatTarget = null
         lastSeenRecentsOrderedIds = emptyList()
         recentlyPrunedAtMs.clear()
         lastAutoLoadMoreRecentsSize = -1
@@ -1286,6 +1321,45 @@ object NativeRobinHooks {
                                     }
                                 }
                                 lastSeenRecentsOrderedIds = ArrayList(seenNormIds)
+                                val pendingNew = pendingNewChatTarget
+                                if (pendingNew != null) {
+                                    if (System.currentTimeMillis() - pendingNew.armedAtMs > 15 * 60_000L) {
+                                        pendingNewChatTarget = null
+                                    } else {
+                                        val matchedId = if (pendingNew.existingConvIds.isNotEmpty()) {
+                                            val selectedNew = activeConvId.takeIf {
+                                                it.isNotEmpty() &&
+                                                    it != pendingNew.fromConvId &&
+                                                    !pendingNew.existingConvIds.contains(it)
+                                            }
+                                            selectedNew ?: seenNormIds.take(5).firstOrNull { cid ->
+                                                cid.isNotEmpty() &&
+                                                    cid != pendingNew.fromConvId &&
+                                                    !pendingNew.existingConvIds.contains(cid)
+                                            }
+                                        } else {
+                                            activeConvId.takeIf { it.isNotEmpty() && it != pendingNew.fromConvId }
+                                        }
+                                        if (!matchedId.isNullOrEmpty()) {
+                                            pendingNewChatTarget = null
+                                            val matchedTitle = knownThreadsByConvId[matchedId]?.title?.ifBlank { "New chat" } ?: "New chat"
+                                            appContext?.let { hCtx ->
+                                                runCatching {
+                                                    val updated = CompanionBridge.loadProjects(hCtx)
+                                                        .assignChat(pendingNew.projectId, matchedId, matchedTitle)
+                                                    CompanionBridge.saveProjects(hCtx, updated)
+                                                    refreshCache(hCtx)
+                                                }.onFailure { t ->
+                                                    xlog(Log.WARN, "Failed to auto-assign new chat $matchedId to ${pendingNew.projectName}: ${t.message}")
+                                                }
+                                            }
+                                            xlog(Log.INFO, "Auto-assigned new chat $matchedId ('$matchedTitle') to project '${pendingNew.projectName}' (${pendingNew.projectId})")
+                                            mainHandler.post {
+                                                onPendingNewChatAssigned?.invoke(pendingNew.projectId, pendingNew.projectName, matchedId, matchedTitle)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
 
