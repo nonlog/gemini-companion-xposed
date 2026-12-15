@@ -5,13 +5,18 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.Window
 import android.widget.EditText
 import dev.nonlog.geminicompanion.model.CompanionSettings
 import dev.nonlog.geminicompanion.storage.CompanionBridge
@@ -54,6 +59,12 @@ class GeminiOverlayController(
     private var cachedAttachmentsViewId: Int = -1
     private var cachedStopComposeViewId: Int = -1
     private var cachedStopButtonViewId: Int = -1
+    @Volatile
+    private var projectsHeaderBounds: Rect? = null
+    private var wrappedWindowCallback: Window.Callback? = null
+    private var headerLongPressDownX: Float = 0f
+    private var headerLongPressDownY: Float = 0f
+    private var headerLongPressRunnable: Runnable? = null
 
     private val preDrawListener = ViewTreeObserver.OnPreDrawListener {
         val d = activePreDrawDrawer
@@ -323,6 +334,7 @@ class GeminiOverlayController(
         runCatching {
             activity.window?.decorView?.viewTreeObserver?.addOnGlobalLayoutListener(layoutListener)
         }
+        installHeaderLongPressObserver()
         mainHandler.postDelayed({
             if (!destroyed && !activity.isFinishing && settings.enabled && settings.quotaCardEnabled) {
                 NativeRobinHooks.triggerBackgroundQuotaRefresh(activity, force = false)
@@ -355,6 +367,8 @@ class GeminiOverlayController(
     fun detach() {
         destroyed = true
         mainHandler.removeCallbacks(syncRunnable)
+        cancelHeaderLongPress()
+        restoreWindowCallback()
         detachPreDrawListener()
         runCatching { activity.unregisterReceiver(settingsPushReceiver) }
         runCatching {
@@ -441,9 +455,15 @@ class GeminiOverlayController(
         }
         quickMentionOverlay.setDrawerOpen(drawerOpen)
         if (drawer != null && drawerOpen) {
+            val headerNode = drawerNodes.firstOrNull {
+                it.text.equals("Projects", ignoreCase = true) && !it.bounds.isEmpty
+            }
+            projectsHeaderBounds = headerNode?.bounds?.let { Rect(it) }
             quotaOverlay.attachOrUpdate(drawer, drawerNodes, settings, drawerVisible = true)
             projectsOverlay.attachOrUpdate(drawer, drawerNodes, settings, drawerVisible = true)
         } else {
+            projectsHeaderBounds = null
+            cancelHeaderLongPress()
             if (drawer == null) detachPreDrawListener()
             quotaOverlay.hide()
             projectsOverlay.hide()
@@ -472,6 +492,102 @@ class GeminiOverlayController(
     @Volatile
     private var cachedAccountDir: RobinDexResolver.TikTokAccountDirectory = RobinDexResolver.TikTokAccountDirectory()
 
+    @Volatile
+    private var cachedTngAccountMtime: Long = -1L
+
+    @Volatile
+    private var cachedTngAccountLen: Long = -1L
+
+    @Volatile
+    private var cachedTngAccountEmail: String = ""
+
+    private fun cancelHeaderLongPress() {
+        headerLongPressRunnable?.let { mainHandler.removeCallbacks(it) }
+        headerLongPressRunnable = null
+    }
+
+    private fun installHeaderLongPressObserver() {
+        val win = activity.window ?: return
+        val orig = win.callback ?: return
+        if (wrappedWindowCallback != null) return
+        wrappedWindowCallback = orig
+        val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop.toFloat()
+        val padPx = (10f * activity.resources.displayMetrics.density).toInt()
+        val proxy = java.lang.reflect.Proxy.newProxyInstance(
+            Window.Callback::class.java.classLoader,
+            arrayOf(Window.Callback::class.java),
+        ) { _, method, args ->
+            if (method.name == "dispatchTouchEvent" && args != null && args.size == 1 && args[0] is MotionEvent) {
+                val ev = args[0] as MotionEvent
+                if (!destroyed && lastDrawerOpen == true && settings.enabled && settings.projectsEnabled) {
+                    val b = projectsHeaderBounds
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            cancelHeaderLongPress()
+                            if (b != null &&
+                                ev.rawX >= (b.left - padPx) && ev.rawX <= (b.right + padPx * 6) &&
+                                ev.rawY >= (b.top - padPx) && ev.rawY <= (b.bottom + padPx)
+                            ) {
+                                headerLongPressDownX = ev.rawX
+                                headerLongPressDownY = ev.rawY
+                                val r = Runnable {
+                                    headerLongPressRunnable = null
+                                    if (!destroyed && !activity.isFinishing && lastDrawerOpen == true) {
+                                        runCatching {
+                                            activity.window?.decorView?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                        }
+                                        projectsOverlay.showProjectsMenuSheet()
+                                    }
+                                }
+                                headerLongPressRunnable = r
+                                mainHandler.postDelayed(r, 450L)
+                            }
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            if (headerLongPressRunnable != null) {
+                                val dx = kotlin.math.abs(ev.rawX - headerLongPressDownX)
+                                val dy = kotlin.math.abs(ev.rawY - headerLongPressDownY)
+                                if (dx > touchSlop || dy > touchSlop) {
+                                    cancelHeaderLongPress()
+                                }
+                            }
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            cancelHeaderLongPress()
+                        }
+                    }
+                } else if (headerLongPressRunnable != null) {
+                    cancelHeaderLongPress()
+                }
+            }
+            if (args == null) method.invoke(orig) else method.invoke(orig, *args)
+        } as Window.Callback
+        win.callback = proxy
+    }
+
+    private fun restoreWindowCallback() {
+        val orig = wrappedWindowCallback ?: return
+        wrappedWindowCallback = null
+        runCatching { activity.window?.callback = orig }
+    }
+
+    private fun readActiveEmailFromTngAccountPb(): String {
+        val tngFile = java.io.File(activity.filesDir, "tng/shared/Account.pb")
+        if (!tngFile.isFile || !tngFile.canRead()) return ""
+        val mtime = tngFile.lastModified()
+        val len = tngFile.length()
+        if (mtime != cachedTngAccountMtime || len != cachedTngAccountLen) {
+            val found = runCatching {
+                val raw = String(tngFile.readBytes(), Charsets.ISO_8859_1)
+                TNG_EMAIL_REGEX.find(raw)?.value?.trim()?.lowercase(java.util.Locale.US).orEmpty()
+            }.getOrDefault("")
+            cachedTngAccountMtime = mtime
+            cachedTngAccountLen = len
+            cachedTngAccountEmail = found
+        }
+        return cachedTngAccountEmail
+    }
+
     private fun loadAccountDirectory(): RobinDexResolver.TikTokAccountDirectory {
         val pbFile = java.io.File(activity.filesDir, "AccountData.pb")
         if (pbFile.isFile && pbFile.canRead()) {
@@ -490,6 +606,9 @@ class GeminiOverlayController(
     }
 
     private fun resolveActiveAccountKey(): String? {
+        val tngEmail = readActiveEmailFromTngAccountPb()
+        if (tngEmail.contains('@') && !tngEmail.contains(' ')) return tngEmail
+
         val directEmail = NativeRobinHooks.footerAccountEmail.trim().lowercase(java.util.Locale.US)
         if (directEmail.contains('@') && !directEmail.contains(' ')) return directEmail
 
@@ -521,6 +640,10 @@ class GeminiOverlayController(
                 }
             }
         }
+    }
+
+    companion object {
+        private val TNG_EMAIL_REGEX = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")
     }
 
     private fun detectActiveAccountId(): String? {

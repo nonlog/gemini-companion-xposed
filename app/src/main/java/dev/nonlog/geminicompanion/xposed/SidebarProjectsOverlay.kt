@@ -232,16 +232,6 @@ class SidebarProjectsOverlay(
             subtitle = null,
             edgeToEdgeList = true,
         ) { sheet, body, p ->
-            body.addView(GeminiSheetHelper.makeSheetListRow(
-                activity,
-                "WebDAV sync",
-                p,
-                icon = lumiIcon("gs_cloud_rond100_vd_theme_24", "assistant_lumi_icons_public_24"),
-                trailing = if (settings.hasValidWebDav) "Configured" else "Set up",
-            ) {
-                sheet.dismiss()
-                showWebDavSheet()
-            })
             if (settings.hasValidWebDav) {
                 body.addView(GeminiSheetHelper.makeSheetListRow(
                     activity,
@@ -253,6 +243,16 @@ class SidebarProjectsOverlay(
                     triggerWebDavSync(settings, showToast = true)
                 })
             }
+            body.addView(GeminiSheetHelper.makeSheetListRow(
+                activity,
+                "WebDAV sync",
+                p,
+                icon = lumiIcon("gs_cloud_rond100_vd_theme_24", "assistant_lumi_icons_public_24"),
+                trailing = if (settings.hasValidWebDav) "Configured" else "Set up",
+            ) {
+                sheet.dismiss()
+                showWebDavSheet()
+            })
             body.addView(GeminiSheetHelper.makeSheetListRow(
                 activity,
                 "Replace Notebooks",
@@ -541,6 +541,18 @@ class SidebarProjectsOverlay(
                 sheet.dismiss()
                 showCreateOrRenameSheet(proj)
             })
+            val settings = CompanionBridge.loadSettings(activity)
+            if (settings.hasValidWebDav) {
+                body.addView(GeminiSheetHelper.makeSheetListRow(
+                    activity,
+                    "Sync WebDAV now",
+                    p,
+                    icon = lumiIcon("assistant_lumi_icons_autorenew_24", "gs2_autorenew_wght300rond100_vd_theme_24"),
+                ) {
+                    sheet.dismiss()
+                    triggerWebDavSync(settings, showToast = true)
+                })
+            }
             body.addView(GeminiSheetHelper.makeSheetListRow(
                 activity,
                 "Projects & WebDAV sync",
