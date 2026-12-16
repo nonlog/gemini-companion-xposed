@@ -508,7 +508,7 @@ class SidebarProjectsOverlay(
                 return@execute
             }
             mainHandler.post {
-                val renamed = NativeRobinHooks.renameThreadNatively(rawId.ifEmpty { effectiveNorm }, res.title)
+                val renamed = NativeRobinHooks.renameThreadNatively(rawId.ifEmpty { effectiveNorm }, res.title, currentTitle)
                 if (renamed) {
                     val curStore = CompanionBridge.loadProjects(activity)
                     val updated = curStore.updateChatTitle(effectiveNorm, res.title)

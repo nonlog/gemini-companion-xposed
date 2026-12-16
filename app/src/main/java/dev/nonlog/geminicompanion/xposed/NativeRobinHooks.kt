@@ -144,6 +144,7 @@ object NativeRobinHooks {
     private val quotaInstalled = AtomicBoolean(false)
     private val customizeConnectorsInstalled = AtomicBoolean(false)
     private val mentionsInstalled = AtomicBoolean(false)
+    private val dialogRenameInstalled = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
@@ -297,6 +298,18 @@ object NativeRobinHooks {
 
     @Volatile
     private var sideNavNewChatMethod: Method? = null
+
+    @Volatile
+    private var sideNavLongPressMethod: Method? = null
+
+    @Volatile
+    private var latestGtglBuilder: ((threadId: String, title: String) -> Any)? = null
+
+    @Volatile
+    private var pendingSheetAutoClickRenameForConvId: String? = null
+
+    @Volatile
+    private var pendingSheetAutoClickRenameAtMs: Long = 0L
 
     @Volatile
     private var latestQuickLinkHandler: Any? = null
@@ -756,13 +769,20 @@ object NativeRobinHooks {
         return false
     }
 
-    fun renameThreadNatively(rawOrNormId: String, newTitle: String): Boolean {
+    fun renameThreadNatively(rawOrNormId: String, newTitle: String, fallbackTitle: String = ""): Boolean {
         val cleanTitle = newTitle.trim()
         if (cleanTitle.isEmpty()) return false
         val normId = ProjectStoreState.normalizeConvId(rawOrNormId)
         val known = knownThreadsByConvId[normId]
-        val gtgl = known?.gtgl ?: return false
-        val rawId = known.rawThreadId.ifEmpty { rawOrNormId }
+        val rawId = known?.rawThreadId?.ifEmpty { rawOrNormId }
+            ?: if (rawOrNormId.startsWith("c_") || rawOrNormId.contains(":")) rawOrNormId else "$observedThreadIdPrefix$normId"
+        val gtgl = known?.gtgl ?: runCatching {
+            latestGtglBuilder?.invoke(rawId, fallbackTitle.ifEmpty { cleanTitle })
+        }.getOrNull()
+        if (gtgl == null) {
+            xlog(Log.WARN, "renameThreadNatively: no gtgl available for $normId ($rawId)")
+            return false
+        }
 
         val vm = latestThreadsActionsVmRef?.get() ?: runCatching {
             val prov = latestThreadsActionsProvider ?: return@runCatching null
@@ -785,22 +805,43 @@ object NativeRobinHooks {
         }
         loggedRenameMethodsOnce = true
 
-        // Fallback: trigger native Compose RENAME action and auto-fill the native Rename dialog
+        // Fallback 1: trigger native Compose RENAME action and auto-fill the native Rename dialog
         val handler = latestComposeActionHandler
         val invokeM = composeActionInvokeMethod
         val renameAction = composeRenameEnum
         if (handler != null && invokeM != null && renameAction != null) {
             pendingNativeDialogRenameTitle = cleanTitle
             pendingNativeDialogRenameAtMs = System.currentTimeMillis()
-            return runCatching {
+            val ok = runCatching {
                 invokeM.invoke(handler, renameAction, gtgl)
-                xlog(Log.INFO, "Triggered native Compose RENAME action fallback for $normId -> \"$cleanTitle\"")
+                xlog(Log.INFO, "Triggered native Compose RENAME action for $normId -> \"$cleanTitle\"")
                 true
             }.onFailure { t ->
                 pendingNativeDialogRenameTitle = null
                 xlog(Log.WARN, "Compose RENAME action fallback failed: ${t.message}")
             }.getOrDefault(false)
+            if (ok) return true
         }
+
+        // Fallback 2: open native thread actions sheet via SideNavHandler long-press -> auto-click Rename -> auto-submit dialog
+        val snHandler = latestSideNavHandler
+        val lpMethod = sideNavLongPressMethod
+        if (snHandler != null && lpMethod != null) {
+            pendingSheetAutoClickRenameForConvId = normId
+            pendingSheetAutoClickRenameAtMs = System.currentTimeMillis()
+            pendingNativeDialogRenameTitle = cleanTitle
+            pendingNativeDialogRenameAtMs = System.currentTimeMillis()
+            return runCatching {
+                lpMethod.invoke(snHandler, gtgl)
+                xlog(Log.INFO, "Triggered native SideNav long-press -> Rename dialog for $normId -> \"$cleanTitle\"")
+                true
+            }.onFailure { t ->
+                pendingSheetAutoClickRenameForConvId = null
+                pendingNativeDialogRenameTitle = null
+                xlog(Log.WARN, "SideNav long-press rename fallback failed: ${t.message}")
+            }.getOrDefault(false)
+        }
+        xlog(Log.WARN, "renameThreadNatively: no native handler ready (vm=${vm != null}, sideNav=${snHandler != null}, lp=${lpMethod != null})")
         return false
     }
 
@@ -959,6 +1000,7 @@ object NativeRobinHooks {
         if (!quotaInstalled.get()) installQuotaHooks(module, classLoader, map)
         if (!mentionsInstalled.get()) installMentionsHooks(module, classLoader, map)
         if (!customizeConnectorsInstalled.get()) installCustomizeConnectorsTabHook(module, classLoader)
+        if (!dialogRenameInstalled.get()) installDialogRenameHook(module)
 
         val okCount = listOf(
             sideNavInstalled.get(),
@@ -2113,10 +2155,13 @@ object NativeRobinHooks {
             val cktmLongPress = cktmClass.declaredMethods.firstOrNull {
                 it.parameterCount == 1 && it.parameterTypes[0] == gtglClass
             }?.apply { isAccessible = true }
+            sideNavLongPressMethod = cktmLongPress
+            latestGtglBuilder = { tid, tTitle -> buildGtgl(null, tid, tTitle) }
             if (cktmLongPress != null) {
                 module.hook(cktmLongPress)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
+                        latestSideNavHandler = chain.thisObject
                         val gtgl = chain.getArg(0)
                         if (gtgl != null) {
                             val rawE = (gtglIdField.get(gtgl) as? String).orEmpty()
@@ -2885,6 +2930,23 @@ object NativeRobinHooks {
                 val title = parsedTitle.ifEmpty { latestSheetCleanTitle }
                 if (rawId.isEmpty() && title.isEmpty()) return
 
+                val pendingAutoConv = pendingSheetAutoClickRenameForConvId
+                if (pendingAutoConv != null && System.currentTimeMillis() - pendingSheetAutoClickRenameAtMs < 6_000L) {
+                    val curNorm = ProjectStoreState.normalizeConvId(rawId)
+                    if (curNorm == pendingAutoConv || pendingAutoConv.isEmpty()) {
+                        pendingSheetAutoClickRenameForConvId = null
+                        rootView.alpha = 0f
+                        val renameBtn = findViewByTextInTree(rootView, setOf("rename", "重命名"))
+                        if (renameBtn != null) {
+                            xlog(Log.INFO, "Auto-clicking native Rename button in thread sheet for $curNorm")
+                            rootView.post {
+                                runCatching { renameBtn.performClick() }
+                            }
+                            return
+                        }
+                    }
+                }
+
                 val ctx = rootView.context
                 val moveBtnId = resolveResId(
                     ctx,
@@ -3135,6 +3197,91 @@ object NativeRobinHooks {
         }.onFailure { t ->
             xlog(Log.WARN, "Thread sheet hook skipped: ${t.message}")
         }
+    }
+
+    private fun findViewByTextInTree(root: View, lowerTexts: Set<String>): View? {
+        val queue = ArrayDeque<View>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val v = queue.removeFirst()
+            if (v is android.widget.TextView) {
+                val t = v.text?.toString()?.trim()?.lowercase(Locale.US).orEmpty()
+                if (t in lowerTexts) return v
+            }
+            if (v is android.view.ViewGroup) {
+                for (i in 0 until v.childCount) queue.add(v.getChildAt(i))
+            }
+        }
+        return null
+    }
+
+    private fun installDialogRenameHook(module: XposedModule) {
+        if (dialogRenameInstalled.get()) return
+        runCatching {
+            val showMethod = android.app.Dialog::class.java.getDeclaredMethod("show")
+            module.hook(showMethod)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val res = chain.proceed()
+                    val targetTitle = pendingNativeDialogRenameTitle
+                    if (targetTitle != null && System.currentTimeMillis() - pendingNativeDialogRenameAtMs < 8_000L) {
+                        val dialog = chain.thisObject as? android.app.Dialog
+                        val decor = dialog?.window?.decorView
+                        if (dialog != null && decor != null) {
+                            fun tryFillAndSubmit(attempt: Int) {
+                                val titleNow = pendingNativeDialogRenameTitle ?: return
+                                if (!dialog.isShowing) return
+                                val editText = findEditTextInTree(decor)
+                                val confirmBtn = findViewByTextInTree(
+                                    decor,
+                                    setOf("rename", "save", "ok", "confirm", "重命名", "保存", "确定"),
+                                ) ?: (dialog as? android.app.AlertDialog)?.getButton(android.content.DialogInterface.BUTTON_POSITIVE)
+                                if (editText != null && confirmBtn != null) {
+                                    pendingNativeDialogRenameTitle = null
+                                    runCatching {
+                                        dialog.window?.setDimAmount(0f)
+                                        decor.alpha = 0f
+                                    }
+                                    runCatching {
+                                        editText.setText(titleNow)
+                                        editText.setSelection(titleNow.length)
+                                    }
+                                    mainHandler.postDelayed({
+                                        runCatching {
+                                            confirmBtn.isEnabled = true
+                                            confirmBtn.performClick()
+                                            xlog(Log.INFO, "Auto-submitted native Rename dialog -> \"$titleNow\"")
+                                        }.onFailure { t ->
+                                            xlog(Log.WARN, "Native Rename dialog confirm click failed: ${t.message}")
+                                        }
+                                    }, 90L)
+                                } else if (attempt < 5) {
+                                    mainHandler.postDelayed({ tryFillAndSubmit(attempt + 1) }, 70L)
+                                }
+                            }
+                            decor.post { tryFillAndSubmit(0) }
+                        }
+                    }
+                    res
+                }
+            dialogRenameInstalled.set(true)
+            xlog(Log.INFO, "Installed Dialog.show() native auto-rename hook")
+        }.onFailure { t ->
+            xlog(Log.WARN, "Dialog.show() hook skipped: ${t.message}")
+        }
+    }
+
+    private fun findEditTextInTree(root: View): EditText? {
+        val queue = ArrayDeque<View>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val v = queue.removeFirst()
+            if (v is EditText) return v
+            if (v is android.view.ViewGroup) {
+                for (i in 0 until v.childCount) queue.add(v.getChildAt(i))
+            }
+        }
+        return null
     }
 
     private fun installAutoHighHooks(module: XposedModule, cl: ClassLoader, map: RobinHookMap) {
