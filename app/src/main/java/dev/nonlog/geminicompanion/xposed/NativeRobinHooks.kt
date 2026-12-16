@@ -2932,32 +2932,80 @@ object NativeRobinHooks {
                         val parentGroup = moveBtn.parent as? android.view.ViewGroup
                         if (parentGroup != null) {
                             val aiTag = "gxu_ai_rename_sheet_btn"
-                            val existingAiBtn = parentGroup.findViewWithTag<android.widget.Button>(aiTag)
+                            val existingAiView = parentGroup.findViewWithTag<android.widget.TextView>(aiTag)
                             if (pair.first.hasValidAutoRename) {
-                                val aiBtn = existingAiBtn ?: android.widget.Button(ctx).apply {
-                                    tag = aiTag
-                                    isAllCaps = false
-                                    gravity = moveBtn.gravity
-                                    setTextColor(moveBtn.textColors)
-                                    textSize = moveBtn.textSize / ctx.resources.displayMetrics.scaledDensity
-                                    typeface = moveBtn.typeface
-                                    background = moveBtn.background?.constantState?.newDrawable()?.mutate()
-                                    setPadding(moveBtn.paddingLeft, moveBtn.paddingTop, moveBtn.paddingRight, moveBtn.paddingBottom)
-                                    layoutParams = moveBtn.layoutParams
-                                    val idx = parentGroup.indexOfChild(moveBtn)
-                                    parentGroup.addView(this, (idx + 1).coerceAtMost(parentGroup.childCount))
+                                val density = ctx.resources.displayMetrics.density
+                                val iconGapPx = runCatching {
+                                    val m = moveBtn.javaClass.methods.firstOrNull {
+                                        it.name == "getIconPadding" && it.parameterCount == 0
+                                    }
+                                    (m?.invoke(moveBtn) as? Int)?.takeIf { it > 0 }
+                                }.getOrNull() ?: moveBtn.compoundDrawablePadding.takeIf { it > 0 }
+                                    ?: (20f * density).toInt()
+                                val iconSizePx = (24f * density).toInt()
+                                val sparkDr = ProjectIconCatalog.createDrawable(ctx, "spark", sizeDp = 24f).apply {
+                                    setTint(moveBtn.currentTextColor)
+                                    setBounds(0, 0, iconSizePx, iconSizePx)
                                 }
-                                aiBtn.visibility = View.VISIBLE
-                                aiBtn.text = "AI Rename"
-                                setMaterialButtonIcon(aiBtn, 0, "spark")
-                                aiBtn.setOnClickListener {
+                                val aiRow = existingAiView ?: android.widget.TextView(ctx).apply {
+                                    tag = aiTag
+                                    isClickable = true
+                                    isFocusable = true
+                                    elevation = 0f
+                                    stateListAnimator = null
+                                    gravity = android.view.Gravity.CENTER_VERTICAL or android.view.Gravity.START
+                                    setTextColor(moveBtn.textColors)
+                                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, moveBtn.textSize)
+                                    typeface = moveBtn.typeface
+                                    minHeight = moveBtn.minHeight.takeIf { it > 0 } ?: (48f * density).toInt()
+                                    minimumHeight = moveBtn.minimumHeight.takeIf { it > 0 } ?: (48f * density).toInt()
+                                    setPaddingRelative(
+                                        moveBtn.paddingStart,
+                                        moveBtn.paddingTop,
+                                        moveBtn.paddingEnd,
+                                        moveBtn.paddingBottom,
+                                    )
+                                    val tv = android.util.TypedValue()
+                                    if (ctx.theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true)) {
+                                        setBackgroundResource(tv.resourceId)
+                                    } else {
+                                        background = null
+                                    }
+                                    val lp = moveBtn.layoutParams
+                                    layoutParams = if (lp is android.view.ViewGroup.MarginLayoutParams) {
+                                        android.widget.LinearLayout.LayoutParams(lp.width, lp.height).apply {
+                                            setMargins(lp.leftMargin, lp.topMargin, lp.rightMargin, lp.bottomMargin)
+                                        }
+                                    } else {
+                                        android.widget.LinearLayout.LayoutParams(
+                                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                                            lp?.height ?: android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                                        )
+                                    }
+                                    val renameIdx = (0 until parentGroup.childCount).firstOrNull { i ->
+                                        val child = parentGroup.getChildAt(i)
+                                        child is android.widget.TextView &&
+                                            child.text?.toString()?.trim()?.equals("Rename", ignoreCase = true) == true
+                                    }
+                                    val insertIdx = if (renameIdx != null) {
+                                        (renameIdx + 1).coerceAtMost(parentGroup.childCount)
+                                    } else {
+                                        parentGroup.indexOfChild(moveBtn).coerceAtLeast(0)
+                                    }
+                                    parentGroup.addView(this, insertIdx)
+                                }
+                                aiRow.visibility = View.VISIBLE
+                                aiRow.text = "AI Rename"
+                                aiRow.compoundDrawablePadding = iconGapPx
+                                aiRow.setCompoundDrawablesRelative(sparkDr, null, null, null)
+                                aiRow.setOnClickListener {
                                     runCatching { ckppDismiss.invoke(frag) }
                                     mainHandler.postDelayed({
                                         onAiRenameThreadRequested?.invoke(rawId, title)
                                     }, 100L)
                                 }
                             } else {
-                                existingAiBtn?.visibility = View.GONE
+                                existingAiView?.visibility = View.GONE
                             }
                         }
                     }
