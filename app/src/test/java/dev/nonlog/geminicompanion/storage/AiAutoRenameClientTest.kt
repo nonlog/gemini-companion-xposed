@@ -70,5 +70,6 @@ class AiAutoRenameClientTest {
             "OnePlus 12 无线 ADB 排查",
             AiAutoRenameClient.sanitizeGeneratedTitle("<think>hmm</think>\n标题：「OnePlus 12 无线 ADB 排查。」"),
         )
+        assertEquals("sparkle", dev.nonlog.geminicompanion.model.ProjectIconCatalog.specFor("sparkle").key)
     }
 }

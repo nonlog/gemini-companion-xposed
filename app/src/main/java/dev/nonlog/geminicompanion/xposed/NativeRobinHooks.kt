@@ -2943,7 +2943,7 @@ object NativeRobinHooks {
                                 }.getOrNull() ?: moveBtn.compoundDrawablePadding.takeIf { it > 0 }
                                     ?: (20f * density).toInt()
                                 val iconSizePx = (24f * density).toInt()
-                                val sparkDr = ProjectIconCatalog.createDrawable(ctx, "spark", sizeDp = 24f).apply {
+                                val sparkDr = ProjectIconCatalog.createDrawable(ctx, "sparkle", sizeDp = 24f).apply {
                                     setTint(moveBtn.currentTextColor)
                                     setBounds(0, 0, iconSizePx, iconSizePx)
                                 }

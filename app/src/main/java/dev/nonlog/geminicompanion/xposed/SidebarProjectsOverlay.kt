@@ -257,7 +257,7 @@ class SidebarProjectsOverlay(
                 activity,
                 "AI Auto-Rename",
                 p,
-                icon = ProjectIconCatalog.createDrawable(activity, "spark", sizeDp = 24f),
+                icon = ProjectIconCatalog.createDrawable(activity, "sparkle", sizeDp = 24f),
                 trailing = if (settings.hasValidAutoRename) settings.normalizedAutoRenameModel else "Off",
             ) {
                 sheet.dismiss()
