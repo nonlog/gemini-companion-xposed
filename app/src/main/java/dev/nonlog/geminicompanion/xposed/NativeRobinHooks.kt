@@ -313,6 +313,44 @@ object NativeRobinHooks {
     @Volatile
     private var pendingOpenConnectorsTabAtMs: Long = 0L
 
+    @Volatile
+    private var latestThreadsActionsProvider: Any? = null
+
+    @Volatile
+    private var latestThreadsActionsVmRef: WeakReference<Any>? = null
+
+    @Volatile
+    private var latestComposeActionHandler: Any? = null
+
+    @Volatile
+    private var composeActionInvokeMethod: Method? = null
+
+    @Volatile
+    private var composeRenameEnum: Any? = null
+
+    @Volatile
+    private var latestGtglClass: Class<*>? = null
+
+    @Volatile
+    private var loggedRenameMethodsOnce: Boolean = false
+
+    @Volatile
+    private var lastSentPrompt: String = ""
+
+    @Volatile
+    private var lastSentPromptAtMs: Long = 0L
+
+    private val promptByConvId = ConcurrentHashMap<String, String>()
+    private val runningThreadIds: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
+    private val seenRecentsEverIds: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
+    private val attemptedAutoRenameIds: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
+
+    @Volatile
+    var pendingNativeDialogRenameTitle: String? = null
+
+    @Volatile
+    var pendingNativeDialogRenameAtMs: Long = 0L
+
     val foldedQuickLinks: java.util.concurrent.CopyOnWriteArrayList<FoldedQuickLink> =
         java.util.concurrent.CopyOnWriteArrayList()
 
@@ -642,6 +680,129 @@ object NativeRobinHooks {
 
     @Volatile
     var onActiveThreadChanged: ((convId: String, title: String) -> Unit)? = null
+
+    @Volatile
+    var onAutoRenameCandidate: ((normConvId: String, rawThreadId: String, currentTitle: String, firstPrompt: String) -> Unit)? = null
+
+    @Volatile
+    var onAiRenameThreadRequested: ((rawThreadId: String, currentTitle: String) -> Unit)? = null
+
+    fun recordSentPrompt(prompt: String?) {
+        val clean = prompt.orEmpty().trim()
+        if (clean.length < 4) return
+        lastSentPrompt = clean
+        lastSentPromptAtMs = System.currentTimeMillis()
+        val curId = activeConvId
+        if (curId.isNotEmpty() && !promptByConvId.containsKey(curId)) {
+            promptByConvId[curId] = clean
+        }
+    }
+
+    fun getCapturedPromptForConv(normId: String): String {
+        val existing = promptByConvId[normId].orEmpty()
+        if (existing.isNotEmpty()) return existing
+        if (System.currentTimeMillis() - lastSentPromptAtMs < 120_000L) {
+            return lastSentPrompt
+        }
+        return ""
+    }
+
+    fun markAutoRenameAttempted(normId: String) {
+        if (normId.isNotEmpty()) attemptedAutoRenameIds.add(normId)
+    }
+
+    fun isAutoRenameAttempted(normId: String): Boolean =
+        normId.isNotEmpty() && attemptedAutoRenameIds.contains(normId)
+
+    private fun tryInvokeDirectRenameOnTarget(target: Any, gtgl: Any, rawId: String, newTitle: String): Boolean {
+        val cls = target.javaClass
+        val gtglCls = latestGtglClass ?: gtgl.javaClass
+        val methods = cls.declaredMethods.filter { m ->
+            !Modifier.isStatic(m.modifiers) && !m.isBridge && !m.isSynthetic && m.parameterCount == 2
+        }
+        if (!loggedRenameMethodsOnce) {
+            val sigs = methods.joinToString(", ") { m ->
+                "${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }}):${m.returnType.simpleName}"
+            }
+            xlog(Log.INFO, "Rename target ${cls.name} 2-arg methods: $sigs")
+        }
+        val gtglStrMethod = methods.firstOrNull { m ->
+            m.parameterTypes[0].isAssignableFrom(gtglCls) && m.parameterTypes[1] == String::class.java
+        }
+        if (gtglStrMethod != null) {
+            return runCatching {
+                gtglStrMethod.isAccessible = true
+                gtglStrMethod.invoke(target, gtgl, newTitle)
+                xlog(Log.INFO, "Invoked direct native rename ${cls.simpleName}.${gtglStrMethod.name}(gtgl, \"$newTitle\")")
+                true
+            }.onFailure { t ->
+                xlog(Log.WARN, "Direct rename (gtgl,String) failed: ${t.message}")
+            }.getOrDefault(false)
+        }
+        val strStrMethod = methods.firstOrNull { m ->
+            m.parameterTypes[0] == String::class.java && m.parameterTypes[1] == String::class.java &&
+                (m.name.contains("rename", ignoreCase = true) || m.name.length <= 2)
+        }
+        if (strStrMethod != null && rawId.isNotEmpty()) {
+            return runCatching {
+                strStrMethod.isAccessible = true
+                strStrMethod.invoke(target, rawId, newTitle)
+                xlog(Log.INFO, "Invoked direct native rename ${cls.simpleName}.${strStrMethod.name}($rawId, \"$newTitle\")")
+                true
+            }.onFailure { t ->
+                xlog(Log.WARN, "Direct rename (String,String) failed: ${t.message}")
+            }.getOrDefault(false)
+        }
+        return false
+    }
+
+    fun renameThreadNatively(rawOrNormId: String, newTitle: String): Boolean {
+        val cleanTitle = newTitle.trim()
+        if (cleanTitle.isEmpty()) return false
+        val normId = ProjectStoreState.normalizeConvId(rawOrNormId)
+        val known = knownThreadsByConvId[normId]
+        val gtgl = known?.gtgl ?: return false
+        val rawId = known.rawThreadId.ifEmpty { rawOrNormId }
+
+        val vm = latestThreadsActionsVmRef?.get() ?: runCatching {
+            val prov = latestThreadsActionsProvider ?: return@runCatching null
+            val getM = prov.javaClass.methods.firstOrNull { it.name == "get" && it.parameterCount == 0 }
+                ?: prov.javaClass.declaredMethods.firstOrNull { it.parameterCount == 0 && it.returnType != Void.TYPE }
+            getM?.apply { isAccessible = true }?.invoke(prov)
+        }.getOrNull()
+        if (vm != null) {
+            if (tryInvokeDirectRenameOnTarget(vm, gtgl, rawId, cleanTitle)) {
+                loggedRenameMethodsOnce = true
+                return true
+            }
+        }
+        val sideNav = latestSideNavHandler
+        if (sideNav != null) {
+            if (tryInvokeDirectRenameOnTarget(sideNav, gtgl, rawId, cleanTitle)) {
+                loggedRenameMethodsOnce = true
+                return true
+            }
+        }
+        loggedRenameMethodsOnce = true
+
+        // Fallback: trigger native Compose RENAME action and auto-fill the native Rename dialog
+        val handler = latestComposeActionHandler
+        val invokeM = composeActionInvokeMethod
+        val renameAction = composeRenameEnum
+        if (handler != null && invokeM != null && renameAction != null) {
+            pendingNativeDialogRenameTitle = cleanTitle
+            pendingNativeDialogRenameAtMs = System.currentTimeMillis()
+            return runCatching {
+                invokeM.invoke(handler, renameAction, gtgl)
+                xlog(Log.INFO, "Triggered native Compose RENAME action fallback for $normId -> \"$cleanTitle\"")
+                true
+            }.onFailure { t ->
+                pendingNativeDialogRenameTitle = null
+                xlog(Log.WARN, "Compose RENAME action fallback failed: ${t.message}")
+            }.getOrDefault(false)
+        }
+        return false
+    }
 
     @Volatile
     var onPendingNewChatAssigned: ((projectId: String, projectName: String, convId: String, title: String) -> Unit)? = null
@@ -1279,8 +1440,49 @@ object NativeRobinHooks {
                                         recencyRank = recentsRealThreadCount - 1,
                                     )
                                     if (normId.isNotEmpty()) {
+                                        val isBrandNew = seenRecentsEverIds.isNotEmpty() && !seenRecentsEverIds.contains(normId)
+                                        seenRecentsEverIds.add(normId)
                                         seenNormIds.add(normId)
                                         knownThreadsByConvId[normId] = kt
+
+                                        val wasRunning = runningThreadIds.contains(normId)
+                                        if (isRunning) {
+                                            runningThreadIds.add(normId)
+                                        } else if (wasRunning) {
+                                            runningThreadIds.remove(normId)
+                                        }
+
+                                        if ((isBrandNew || (wasRunning && !isRunning)) &&
+                                            System.currentTimeMillis() - lastSentPromptAtMs < 120_000L &&
+                                            lastSentPrompt.isNotEmpty() &&
+                                            !promptByConvId.containsKey(normId)
+                                        ) {
+                                            promptByConvId[normId] = lastSentPrompt
+                                        }
+
+                                        val settings = ensureFreshCache()?.first
+                                        if (settings?.hasValidAutoRename == true &&
+                                            !isRunning &&
+                                            !attemptedAutoRenameIds.contains(normId)
+                                        ) {
+                                            val capturedPrompt = promptByConvId[normId].orEmpty()
+                                            val justFinished = wasRunning || isBrandNew
+                                            val looksBroken = dev.nonlog.geminicompanion.storage.AiAutoRenameClient.shouldAutoRenameTitle(title, capturedPrompt)
+                                            if (justFinished || looksBroken) {
+                                                val delayMs = if (justFinished) 3800L else 600L
+                                                mainHandler.postDelayed({
+                                                    val latestKt = knownThreadsByConvId[normId] ?: kt
+                                                    if (!latestKt.isRunning && !attemptedAutoRenameIds.contains(normId)) {
+                                                        val pText = promptByConvId[normId].orEmpty()
+                                                        if (dev.nonlog.geminicompanion.storage.AiAutoRenameClient.shouldAutoRenameTitle(latestKt.title, pText)) {
+                                                            onAutoRenameCandidate?.invoke(normId, latestKt.rawThreadId, latestKt.title, pText)
+                                                        } else {
+                                                            attemptedAutoRenameIds.add(normId)
+                                                        }
+                                                    }
+                                                }, delayMs)
+                                            }
+                                        }
                                     }
                                     if (title.isNotEmpty()) knownThreadsByTitle[title.lowercase(Locale.US)] = kt
                                     if (selected) {
@@ -2521,9 +2723,16 @@ object NativeRobinHooks {
                 val ckvkInvoke = ckvkClass.declaredMethods.first {
                     it.name == "invoke" && it.parameterCount == 2
                 }.apply { isAccessible = true }
+                composeActionInvokeMethod = ckvkInvoke
+                latestGtglClass = gtglClass
+                composeRenameEnum = ckpgClass.enumConstants?.firstOrNull {
+                    val n = (it as? Enum<*>)?.name ?: it.toString()
+                    n.contains("RENAME", ignoreCase = true)
+                }
                 module.hook(ckvkInvoke)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
+                        latestComposeActionHandler = chain.thisObject
                         val ckpgArg = chain.getArg(0)
                         val gtglArg = chain.getArg(1)
                         if (ckpgArg != null && gtglArg != null &&
@@ -2618,6 +2827,12 @@ object NativeRobinHooks {
                     }
             }.apply { isAccessible = true }
             val ckpwClass = peerGetter.returnType
+            val ckpwVmGetter = ckpwClass.declaredMethods.firstOrNull { pm ->
+                !Modifier.isStatic(pm.modifiers) &&
+                    pm.parameterCount == 0 &&
+                    pm.returnType.name.endsWith("ThreadsActionsBottomSheetViewModel")
+            }?.apply { isAccessible = true }
+            latestGtglClass = gtglClass
             val ckppDismiss = ckppClass.getMethod("dismissAllowingStateLoss")
             val ckpwFragField = ckpwClass.instanceFieldsOfType(ckppClass).first()
             val ckpwConvField = ckpwClass.instanceFieldsOfType(gtglClass).first()
@@ -2650,6 +2865,12 @@ object NativeRobinHooks {
             fun applyProjectActionsToSheet(frag: Any, ckpw: Any, rootView: View) {
                 val pair = ensureFreshCache() ?: return
                 if (!pair.first.enabled || !pair.first.projectsEnabled) return
+
+                runCatching {
+                    ckpwVmGetter?.invoke(ckpw)?.let { vm ->
+                        latestThreadsActionsVmRef = WeakReference(vm)
+                    }
+                }
 
                 val gtgl = ckpwConvField.get(ckpw)
                 val rawE = if (gtgl != null) (gtglIdField.get(gtgl) as? String).orEmpty() else ""
@@ -2707,6 +2928,37 @@ object NativeRobinHooks {
                             mainHandler.postDelayed({
                                 onMoveThreadRequested?.invoke(rawId, title)
                             }, 80L)
+                        }
+                        val parentGroup = moveBtn.parent as? android.view.ViewGroup
+                        if (parentGroup != null) {
+                            val aiTag = "gxu_ai_rename_sheet_btn"
+                            val existingAiBtn = parentGroup.findViewWithTag<android.widget.Button>(aiTag)
+                            if (pair.first.hasValidAutoRename) {
+                                val aiBtn = existingAiBtn ?: android.widget.Button(ctx).apply {
+                                    tag = aiTag
+                                    isAllCaps = false
+                                    gravity = moveBtn.gravity
+                                    setTextColor(moveBtn.textColors)
+                                    textSize = moveBtn.textSize / ctx.resources.displayMetrics.scaledDensity
+                                    typeface = moveBtn.typeface
+                                    background = moveBtn.background?.constantState?.newDrawable()?.mutate()
+                                    setPadding(moveBtn.paddingLeft, moveBtn.paddingTop, moveBtn.paddingRight, moveBtn.paddingBottom)
+                                    layoutParams = moveBtn.layoutParams
+                                    val idx = parentGroup.indexOfChild(moveBtn)
+                                    parentGroup.addView(this, (idx + 1).coerceAtMost(parentGroup.childCount))
+                                }
+                                aiBtn.visibility = View.VISIBLE
+                                aiBtn.text = "AI Rename"
+                                setMaterialButtonIcon(aiBtn, 0, "spark")
+                                aiBtn.setOnClickListener {
+                                    runCatching { ckppDismiss.invoke(frag) }
+                                    mainHandler.postDelayed({
+                                        onAiRenameThreadRequested?.invoke(rawId, title)
+                                    }, 100L)
+                                }
+                            } else {
+                                existingAiBtn?.visibility = View.GONE
+                            }
                         }
                     }
                 }
@@ -3103,6 +3355,14 @@ object NativeRobinHooks {
                             val mapRes = chain.proceed()
                             runCatching {
                                 val vmMap = mapRes as? Map<*, *> ?: return@runCatching
+                                if (latestThreadsActionsProvider == null) {
+                                    vmMap.entries.firstOrNull { (k, _) ->
+                                        k?.toString()?.endsWith("ThreadsActionsBottomSheetViewModel") == true
+                                    }?.value?.let { taProv ->
+                                        latestThreadsActionsProvider = taProv
+                                        xlog(Log.INFO, "Captured Hilt ThreadsActionsBottomSheetViewModel provider")
+                                    }
+                                }
                                 val provider = vmMap[USAGE_LIMITS_VM_CLASS] ?: return@runCatching
                                 val isNewProvider = latestUsageLimitsProvider !== provider
                                 latestUsageLimitsProvider = provider

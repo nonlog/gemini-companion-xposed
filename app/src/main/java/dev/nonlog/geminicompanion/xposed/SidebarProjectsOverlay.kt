@@ -255,6 +255,16 @@ class SidebarProjectsOverlay(
             })
             body.addView(GeminiSheetHelper.makeSheetListRow(
                 activity,
+                "AI Auto-Rename",
+                p,
+                icon = ProjectIconCatalog.createDrawable(activity, "spark", sizeDp = 24f),
+                trailing = if (settings.hasValidAutoRename) settings.normalizedAutoRenameModel else "Off",
+            ) {
+                sheet.dismiss()
+                showAutoRenameSheet()
+            })
+            body.addView(GeminiSheetHelper.makeSheetListRow(
+                activity,
                 "Replace Notebooks",
                 p,
                 icon = lumiIcon("assistant_lumi_icons_side_nav_24", "gs2_side_nav_wght300rond100_vd_theme_24"),
@@ -354,6 +364,165 @@ class SidebarProjectsOverlay(
                 }
             }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
             body.addView(btnRow)
+        }
+    }
+
+    fun showAutoRenameSheet() {
+        val settings = CompanionBridge.loadSettings(activity)
+        GeminiSheetHelper.showBottomSheet(
+            activity,
+            title = "AI Auto-Rename",
+            subtitle = "Fixes chats where Gemini copies your first prompt as the title",
+        ) { sheet, body, p ->
+            var enabledState = settings.autoRenameEnabled
+            val toggleRow = GeminiSheetHelper.makeSheetListRow(
+                activity,
+                "Enable AI Auto-Rename",
+                p,
+                trailing = if (enabledState) "ON" else "OFF",
+            ) {
+                enabledState = !enabledState
+            }
+            toggleRow.setOnClickListener {
+                enabledState = !enabledState
+                val tv = (toggleRow as? ViewGroup)?.let { vg ->
+                    (0 until vg.childCount).map { vg.getChildAt(it) }.filterIsInstance<TextView>().lastOrNull()
+                }
+                tv?.text = if (enabledState) "ON" else "OFF"
+            }
+            body.addView(toggleRow)
+
+            val urlIn = GeminiSheetHelper.makeOutlinedInput(
+                activity,
+                "API URL (blank = Gemini API, or OpenAI /v1 URL)",
+                settings.autoRenameApiUrl,
+                p,
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+            )
+            val keyIn = GeminiSheetHelper.makeOutlinedInput(
+                activity,
+                "API Key",
+                settings.autoRenameApiKey,
+                p,
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            )
+            val modelIn = GeminiSheetHelper.makeOutlinedInput(
+                activity,
+                "Model ID (${CompanionSettings.DEFAULT_AUTO_RENAME_MODEL})",
+                settings.normalizedAutoRenameModel,
+                p,
+            )
+            val statusTv = TextView(activity).apply {
+                textSize = 12.5f
+                setTextColor(p.textSecondary)
+                setPadding(dp(4f), dp(4f), dp(4f), dp(6f))
+                text = "Default model: ${CompanionSettings.DEFAULT_AUTO_RENAME_MODEL}"
+            }
+            body.addView(urlIn)
+            body.addView(keyIn)
+            body.addView(modelIn)
+            body.addView(statusTv)
+
+            val buildNext = {
+                settings.copy(
+                    autoRenameEnabled = enabledState,
+                    autoRenameApiUrl = urlIn.text?.toString()?.trim().orEmpty(),
+                    autoRenameApiKey = keyIn.text?.toString()?.trim().orEmpty(),
+                    autoRenameModel = modelIn.text?.toString()?.trim().orEmpty()
+                        .ifEmpty { CompanionSettings.DEFAULT_AUTO_RENAME_MODEL },
+                )
+            }
+
+            val btnRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(6f)
+                }
+            }
+            btnRow.addView(GeminiSheetHelper.makePillButton(activity, "Test", p) {
+                val next = buildNext()
+                if (next.autoRenameApiKey.isEmpty()) {
+                    statusTv.text = "Please enter an API Key first"
+                    return@makePillButton
+                }
+                statusTv.text = "Testing ${next.normalizedAutoRenameModel}…"
+                syncExecutor.execute {
+                    val res = dev.nonlog.geminicompanion.storage.AiAutoRenameClient.generateTitle(
+                        next,
+                        "帮我排查 OnePlus 12 上 Tailscale 无线 ADB 连接超时的问题",
+                    )
+                    mainHandler.post {
+                        statusTv.text = if (res.ok) "OK → ${res.title}" else "Error: ${res.error}"
+                    }
+                }
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8f) } })
+
+            btnRow.addView(GeminiSheetHelper.makePillButton(activity, "Save", p, primary = true) {
+                val next = buildNext()
+                CompanionBridge.saveSettings(activity, next)
+                onSettingsChanged(next)
+                sheet.dismiss()
+                Toast.makeText(
+                    activity,
+                    if (next.hasValidAutoRename) "AI Auto-Rename saved (${next.normalizedAutoRenameModel})" else "AI Auto-Rename saved",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+            body.addView(btnRow)
+        }
+    }
+
+    fun triggerAiRenameForThread(
+        normId: String,
+        rawId: String,
+        currentTitle: String,
+        firstPrompt: String,
+        force: Boolean = false,
+    ) {
+        val settings = CompanionBridge.loadSettings(activity)
+        if (!force && !settings.hasValidAutoRename) return
+        if (settings.autoRenameApiKey.trim().isEmpty()) {
+            if (force) Toast.makeText(activity, "Configure AI Auto-Rename API Key first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val effectiveNorm = normId.ifEmpty { ProjectStoreState.normalizeConvId(rawId) }
+        if (!force && NativeRobinHooks.isAutoRenameAttempted(effectiveNorm)) return
+        val promptSource = firstPrompt.trim().ifEmpty {
+            NativeRobinHooks.getCapturedPromptForConv(effectiveNorm).ifEmpty { currentTitle.trim() }
+        }
+        if (promptSource.length < 4) return
+
+        NativeRobinHooks.markAutoRenameAttempted(effectiveNorm)
+        if (force) {
+            Toast.makeText(activity, "Generating title…", Toast.LENGTH_SHORT).show()
+        }
+        syncExecutor.execute {
+            val res = dev.nonlog.geminicompanion.storage.AiAutoRenameClient.generateTitle(settings, promptSource)
+            android.util.Log.i("GeminiCompanion", "AI Auto-Rename ($effectiveNorm): ok=${res.ok} title='${res.title}' err='${res.error}'")
+            if (!res.ok || res.title.isEmpty()) {
+                if (force) {
+                    mainHandler.post {
+                        Toast.makeText(activity, "AI Rename failed: ${res.error}", Toast.LENGTH_LONG).show()
+                    }
+                }
+                return@execute
+            }
+            mainHandler.post {
+                val renamed = NativeRobinHooks.renameThreadNatively(rawId.ifEmpty { effectiveNorm }, res.title)
+                if (renamed) {
+                    val curStore = CompanionBridge.loadProjects(activity)
+                    val updated = curStore.updateChatTitle(effectiveNorm, res.title)
+                    if (updated != curStore) {
+                        CompanionBridge.saveProjects(activity, updated)
+                        notifyProjectsMutated(triggerSync = true)
+                    }
+                    if (force) {
+                        Toast.makeText(activity, "Renamed → ${res.title}", Toast.LENGTH_SHORT).show()
+                    }
+                } else if (force) {
+                    Toast.makeText(activity, "Generated title: ${res.title} (native rename unavailable)", Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 

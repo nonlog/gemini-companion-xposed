@@ -186,6 +186,27 @@ data class ProjectStoreState(
         )
     }
 
+    fun updateChatTitle(convId: String, newTitle: String, nowMs: Long = System.currentTimeMillis()): ProjectStoreState {
+        val normId = normalizeConvId(convId)
+        val clean = newTitle.trim().take(120)
+        if (normId.isEmpty() || clean.isEmpty()) return this
+        var changed = false
+        val nextProjects = projects.map { p ->
+            var pChanged = false
+            val nextItems = p.items.map { item ->
+                if (item.convId == normId && item.title != clean) {
+                    pChanged = true
+                    changed = true
+                    item.copy(title = clean)
+                } else {
+                    item
+                }
+            }
+            if (pChanged) p.copy(items = nextItems, updatedAt = maxOf(p.updatedAt, nowMs)) else p
+        }
+        return if (changed) copy(projects = nextProjects, updatedAt = maxOf(updatedAt, nowMs)) else this
+    }
+
     fun assignChat(projectId: String, convId: String?, title: String, nowMs: Long = System.currentTimeMillis()): ProjectStoreState {
         val cleanTitle = title.trim().take(120)
         val normId = normalizeConvId(convId).ifEmpty {

@@ -276,6 +276,18 @@ class GeminiOverlayController(
                 projectsOverlay.onActiveThreadChanged(convId, title)
             }
         }
+        NativeRobinHooks.onAutoRenameCandidate = { normId, rawId, currentTitle, firstPrompt ->
+            if (!destroyed && !activity.isFinishing) {
+                projectsOverlay.triggerAiRenameForThread(normId, rawId, currentTitle, firstPrompt, force = false)
+            }
+        }
+        NativeRobinHooks.onAiRenameThreadRequested = { rawId, currentTitle ->
+            if (!destroyed && !activity.isFinishing) {
+                val normId = dev.nonlog.geminicompanion.model.ProjectStoreState.normalizeConvId(rawId)
+                val prompt = NativeRobinHooks.getCapturedPromptForConv(normId)
+                projectsOverlay.triggerAiRenameForThread(normId, rawId, currentTitle, prompt, force = true)
+            }
+        }
         NativeRobinHooks.onPendingNewChatAssigned = { _, projectName, _, _ ->
             if (!destroyed && !activity.isFinishing) {
                 projectsOverlay.onPendingNewChatAssigned(projectName)
@@ -468,6 +480,7 @@ class GeminiOverlayController(
             quotaOverlay.hide()
             projectsOverlay.hide()
             quickMentionOverlay.attachOrUpdate(decor, settings)
+            trackComposerDraft(decor)
 
             // Only fall back to AccessibilityNodeProvider scanning on decorView if native ViewModel
             // hooks failed to install; otherwise NEVER touch Compose semantics on the chat screen!
@@ -481,6 +494,38 @@ class GeminiOverlayController(
                 }
             }
         }
+    }
+
+    @Volatile
+    private var lastObservedComposerDraft: String = ""
+
+    private fun trackComposerDraft(decor: View) {
+        if (!settings.hasValidAutoRename) return
+        val et = findVisibleComposerEditText(decor) ?: return
+        val cur = et.text?.toString()?.trim().orEmpty()
+        if (cur.length >= 4) {
+            lastObservedComposerDraft = cur
+        } else if (cur.isEmpty() && lastObservedComposerDraft.length >= 4) {
+            NativeRobinHooks.recordSentPrompt(lastObservedComposerDraft)
+            lastObservedComposerDraft = ""
+        }
+    }
+
+    private fun findVisibleComposerEditText(root: View): EditText? {
+        val queue = ArrayDeque<View>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 180) {
+            val v = queue.removeFirst()
+            visited++
+            if (v is EditText && v.isShown && v.width > 120 && v.height > 24) {
+                return v
+            }
+            if (v is ViewGroup && v.visibility == View.VISIBLE) {
+                for (i in 0 until v.childCount) queue.add(v.getChildAt(i))
+            }
+        }
+        return null
     }
 
     @Volatile

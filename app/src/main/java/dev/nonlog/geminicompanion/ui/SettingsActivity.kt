@@ -123,6 +123,11 @@ class SettingsActivity : ComponentActivity() {
     private var davPath by mutableStateOf("gemini-projects.json")
     private var davSyncing by mutableStateOf(false)
     private var davStatusMsg by mutableStateOf("")
+    private var aiRenameUrl by mutableStateOf("")
+    private var aiRenameKey by mutableStateOf("")
+    private var aiRenameModel by mutableStateOf(CompanionSettings.DEFAULT_AUTO_RENAME_MODEL)
+    private var aiRenameTesting by mutableStateOf(false)
+    private var aiRenameStatusMsg by mutableStateOf("")
     private var quickMentionText by mutableStateOf(
         CompanionSettings.formatQuickMentionPresetsText(CompanionSettings.defaultQuickMentionPresets())
     )
@@ -206,6 +211,9 @@ class SettingsActivity : ComponentActivity() {
         davUser = settings.webdavUsername
         davPass = settings.webdavPassword
         davPath = settings.webdavPath.ifBlank { "gemini-projects.json" }
+        aiRenameUrl = settings.autoRenameApiUrl
+        aiRenameKey = settings.autoRenameApiKey
+        aiRenameModel = settings.normalizedAutoRenameModel
         quickMentionText = CompanionSettings.formatQuickMentionPresetsText(settings.normalizedQuickMentionPresets)
     }
 
@@ -547,6 +555,113 @@ class SettingsActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(if (davSyncing) "Syncing…" else "Save & Sync Now", fontWeight = FontWeight.Medium)
+                }
+            }
+
+            GeminiSectionCard(title = "AI Auto-Rename") {
+                Text(
+                    text = "Automatically renames chats when Gemini copies your first prompt as the title. Default model: ${CompanionSettings.DEFAULT_AUTO_RENAME_MODEL}.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ToggleRow(
+                    title = "Enable AI Auto-Rename",
+                    desc = "Supports native Gemini API (leave URL blank) or OpenAI-compatible /v1 endpoints",
+                    checked = settings.autoRenameEnabled,
+                ) { v -> updateSettings { it.copy(autoRenameEnabled = v) } }
+                OutlinedTextField(
+                    value = aiRenameUrl,
+                    onValueChange = { aiRenameUrl = it },
+                    label = { Text("API URL (optional)") },
+                    placeholder = { Text("Leave blank for Gemini API, or https://.../v1") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = aiRenameKey,
+                    onValueChange = { aiRenameKey = it },
+                    label = { Text("API Key") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = aiRenameModel,
+                    onValueChange = { aiRenameModel = it },
+                    label = { Text("Model ID") },
+                    placeholder = { Text(CompanionSettings.DEFAULT_AUTO_RENAME_MODEL) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (aiRenameStatusMsg.isNotBlank()) {
+                    Text(
+                        text = aiRenameStatusMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (aiRenameStatusMsg.startsWith("Error:")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val cleanModel = aiRenameModel.trim().ifEmpty { CompanionSettings.DEFAULT_AUTO_RENAME_MODEL }
+                            val next = settings.copy(
+                                autoRenameApiUrl = aiRenameUrl.trim(),
+                                autoRenameApiKey = aiRenameKey.trim(),
+                                autoRenameModel = cleanModel,
+                            )
+                            aiRenameModel = cleanModel
+                            updateSettings { next }
+                            if (next.autoRenameApiKey.isEmpty()) {
+                                aiRenameStatusMsg = "Error: Please enter an API Key first"
+                                return@OutlinedButton
+                            }
+                            aiRenameTesting = true
+                            aiRenameStatusMsg = "Testing $cleanModel…"
+                            syncExecutor.execute {
+                                val res = dev.nonlog.geminicompanion.storage.AiAutoRenameClient.generateTitle(
+                                    next,
+                                    "帮我排查 OnePlus 12 上 Tailscale 无线 ADB 连接超时的问题",
+                                )
+                                runOnUiThread {
+                                    aiRenameTesting = false
+                                    aiRenameStatusMsg = if (res.ok) "OK → ${res.title}" else "Error: ${res.error}"
+                                }
+                            }
+                        },
+                        enabled = !aiRenameTesting,
+                        shape = RoundedCornerShape(99.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(if (aiRenameTesting) "Testing…" else "Test", fontWeight = FontWeight.Medium)
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            val cleanModel = aiRenameModel.trim().ifEmpty { CompanionSettings.DEFAULT_AUTO_RENAME_MODEL }
+                            aiRenameModel = cleanModel
+                            updateSettings {
+                                it.copy(
+                                    autoRenameApiUrl = aiRenameUrl.trim(),
+                                    autoRenameApiKey = aiRenameKey.trim(),
+                                    autoRenameModel = cleanModel,
+                                )
+                            }
+                            aiRenameStatusMsg = "Saved ($cleanModel)"
+                        },
+                        shape = RoundedCornerShape(99.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Save", fontWeight = FontWeight.Medium)
+                    }
                 }
             }
 

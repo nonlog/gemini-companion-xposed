@@ -27,6 +27,10 @@ data class CompanionSettings(
     val webdavPath: String = "gemini-projects.json",
     val webdavAutoSync: Boolean = true,
     val webdavLastSyncAt: Long = 0L,
+    val autoRenameEnabled: Boolean = false,
+    val autoRenameApiUrl: String = "",
+    val autoRenameApiKey: String = "",
+    val autoRenameModel: String = DEFAULT_AUTO_RENAME_MODEL,
 ) {
     val autoHighEnabled: Boolean
         get() = normalizeThinkingLevel(autoThinkingLevel) != LEVEL_OFF
@@ -39,6 +43,12 @@ data class CompanionSettings(
 
     val hasValidWebDav: Boolean
         get() = webdavEnabled && webdavUrl.trim().isNotEmpty()
+
+    val normalizedAutoRenameModel: String
+        get() = autoRenameModel.trim().ifEmpty { DEFAULT_AUTO_RENAME_MODEL }
+
+    val hasValidAutoRename: Boolean
+        get() = autoRenameEnabled && autoRenameApiKey.trim().isNotEmpty()
 
     fun nextAutoThinkingLevel(): String = when (normalizedThinkingLevel) {
         LEVEL_HIGH -> LEVEL_MEDIUM
@@ -64,12 +74,17 @@ data class CompanionSettings(
         put("webdavPath", webdavPath)
         put("webdavAutoSync", webdavAutoSync)
         put("webdavLastSyncAt", webdavLastSyncAt)
+        put("autoRenameEnabled", autoRenameEnabled)
+        put("autoRenameApiUrl", autoRenameApiUrl)
+        put("autoRenameApiKey", autoRenameApiKey)
+        put("autoRenameModel", normalizedAutoRenameModel)
     }.toString()
 
     companion object {
         const val LEVEL_OFF = "off"
         const val LEVEL_MEDIUM = "medium"
         const val LEVEL_HIGH = "high"
+        const val DEFAULT_AUTO_RENAME_MODEL = "gemini-flash-lite-latest"
 
         fun normalizeMentionName(raw: String?): String =
             raw.orEmpty()
@@ -252,6 +267,12 @@ data class CompanionSettings(
                     webdavPath = obj.optString("webdavPath", "gemini-projects.json").trim().ifEmpty { "gemini-projects.json" },
                     webdavAutoSync = obj.optBoolean("webdavAutoSync", true),
                     webdavLastSyncAt = obj.optLong("webdavLastSyncAt", 0L),
+                    autoRenameEnabled = obj.optBoolean("autoRenameEnabled", false),
+                    autoRenameApiUrl = obj.optString("autoRenameApiUrl", "").trim(),
+                    autoRenameApiKey = obj.optString("autoRenameApiKey", "").trim(),
+                    autoRenameModel = obj.optString("autoRenameModel", DEFAULT_AUTO_RENAME_MODEL)
+                        .trim()
+                        .ifEmpty { DEFAULT_AUTO_RENAME_MODEL },
                 )
             } catch (_: Throwable) {
                 CompanionSettings()
