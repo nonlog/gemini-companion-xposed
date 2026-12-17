@@ -2334,32 +2334,40 @@ object NativeRobinHooks {
                 runCatching {
                     val clbuClass = Class.forName(map.folderRowLambdaClass, false, cl)
                     val clbuCtor = clbuClass.declaredConstructors.first { ctor ->
-                        ctor.parameterCount >= 5 &&
-                            ctor.parameterTypes[1] == ckuvClass &&
-                            ctor.parameterTypes[2] == Int::class.javaPrimitiveType
+                        ctor.parameterCount >= 4 &&
+                            ctor.parameterTypes.any { it == ckuvClass } &&
+                            ctor.parameterTypes.any { it == Int::class.javaPrimitiveType }
                     }.apply { isAccessible = true }
-                    val clbuIconResField = clbuClass.declaredFields.first {
+                    val folderArgIdx = clbuCtor.parameterTypes.indexOfFirst { it == ckuvClass }
+                    val intFields = clbuClass.declaredFields.filter {
                         !Modifier.isStatic(it.modifiers) &&
                             it.type == Int::class.javaPrimitiveType &&
                             it.name != "\$cid"
-                    }.apply { isAccessible = true }
-                    module.hook(clbuCtor)
-                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                        .intercept { chain ->
-                            val res = chain.proceed()
-                            runCatching {
-                                val thisObj = chain.thisObject ?: return@runCatching
-                                val ckuvArg = chain.getArg(1) ?: return@runCatching
-                                val gtak = ckuvFieldB.get(ckuvArg) ?: return@runCatching
-                                val gtakId = gtakIdField.get(gtak) as? String ?: return@runCatching
-                                val customId = customProjectDrawableById[gtakId]
-                                if (customId != null && customId != 0) {
-                                    clbuIconResField.setInt(thisObj, customId)
+                    }.onEach { it.isAccessible = true }
+                    if (folderArgIdx >= 0 && intFields.isNotEmpty()) {
+                        module.hook(clbuCtor)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept { chain ->
+                                val res = chain.proceed()
+                                runCatching {
+                                    val thisObj = chain.thisObject ?: return@runCatching
+                                    val ckuvArg = chain.getArg(folderArgIdx) ?: return@runCatching
+                                    val gtak = ckuvFieldB.get(ckuvArg) ?: return@runCatching
+                                    val gtakId = gtakIdField.get(gtak) as? String ?: return@runCatching
+                                    val customId = customProjectDrawableById[gtakId]
+                                    if (customId != null && customId != 0) {
+                                        val iconField = if (intFields.size == 1) {
+                                            intFields[0]
+                                        } else {
+                                            intFields.firstOrNull { it.getInt(thisObj) >= 0x01000000 } ?: intFields[0]
+                                        }
+                                        iconField.setInt(thisObj, customId)
+                                    }
                                 }
+                                res
                             }
-                            res
-                        }
-                    xlog(Log.INFO, "Installed ${clbuClass.name} native icon ID override hook")
+                        xlog(Log.INFO, "Installed ${clbuClass.name} native icon ID override hook (folderArg=$folderArgIdx, intFields=${intFields.size})")
+                    }
                 }.onFailure { t ->
                     xlog(Log.WARN, "Folder row icon override hook skipped: ${t.message}")
                 }

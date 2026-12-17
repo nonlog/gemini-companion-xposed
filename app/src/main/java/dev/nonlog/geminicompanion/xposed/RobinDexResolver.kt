@@ -161,7 +161,7 @@ data class RobinHookMap(
     }.toString()
 
     companion object {
-        const val SCHEMA_VERSION = 8
+        const val SCHEMA_VERSION = 10
 
         fun fromJsonString(raw: String): RobinHookMap? = runCatching {
             val o = JSONObject(raw)
@@ -816,32 +816,54 @@ object RobinDexResolver {
             }
 
             val folderRowLambdaName = if (folderItemName.isEmpty()) "" else runCatching {
-                kit.findClass {
-                    matcher {
-                        addMethod {
-                            name("<init>")
-                            paramTypes(null, folderItemName, "int", null, "boolean", null, "int")
+                val matchesCtor: (String) -> Boolean = { clsName ->
+                    runCatching {
+                        val c = Class.forName(clsName, false, cl)
+                        c.declaredConstructors.any { ctor ->
+                            ctor.parameterCount >= 4 &&
+                                ctor.parameterTypes.any { it.name == folderItemName } &&
+                                ctor.parameterTypes.any { it == Int::class.javaPrimitiveType }
                         }
-                    }
-                }.firstOrNull()?.name
+                    }.getOrDefault(false)
+                }
+                val byResourceIcon = if (resourceIconName.isNotEmpty()) {
+                    kit.findClass {
+                        matcher {
+                            addMethod {
+                                name("invoke")
+                                paramCount(2)
+                                addInvoke {
+                                    declaredClass(resourceIconName)
+                                    name("<init>")
+                                }
+                            }
+                        }
+                    }.firstOrNull { cd -> matchesCtor(cd.name) }?.name
+                } else {
+                    null
+                }
+                byResourceIcon
                     ?: kit.findClass {
                         matcher {
                             addMethod {
                                 name("<init>")
-                                paramCount(5, 9)
-                                addParamType(folderItemName)
+                                paramTypes(null, folderItemName, "int", null, "boolean", null, "int")
                             }
                         }
-                    }.firstOrNull { cd ->
-                        runCatching {
-                            val c = Class.forName(cd.name, false, cl)
-                            c.declaredConstructors.any { ctor ->
-                                ctor.parameterCount >= 5 &&
-                                    ctor.parameterTypes[1].name == folderItemName &&
-                                    ctor.parameterTypes[2] == Int::class.javaPrimitiveType
+                    }.firstOrNull()?.name
+                    ?: kit.findClass {
+                        matcher {
+                            addMethod {
+                                name("<init>")
+                                paramCount(4, 10)
+                                usingEqStrings()
                             }
-                        }.getOrDefault(false)
-                    }?.name.orEmpty()
+                            addMethod {
+                                name("invoke")
+                                paramCount(2)
+                            }
+                        }
+                    }.firstOrNull { cd -> matchesCtor(cd.name) }?.name.orEmpty()
             }.getOrDefault("")
 
             // Compose Thread Menu & Legacy Sheet
