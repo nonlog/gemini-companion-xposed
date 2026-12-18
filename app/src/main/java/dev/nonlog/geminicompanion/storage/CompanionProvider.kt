@@ -554,4 +554,66 @@ object CompanionBridge {
         val proc = b?.getString(CompanionProvider.KEY_PROCESS, "").orEmpty()
         return ts to proc
     }
+
+    private fun convModelsPrefKey(accountKey: String): String {
+        val clean = CompanionProvider.normalizeAccountKey(accountKey)
+        return if (clean.isEmpty()) "conv_models_v1_default" else "conv_models_v1_$clean"
+    }
+
+    fun saveConvModel(
+        context: Context,
+        convId: String,
+        modeId: Int,
+        variantId: String,
+        accountKey: String = activeAccountKey,
+    ) {
+        val cleanId = ProjectStoreState.normalizeConvId(convId)
+        if (cleanId.isEmpty() || modeId <= 0) return
+        runCatching {
+            val prefs = context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
+            val key = convModelsPrefKey(accountKey)
+            val root = runCatching { org.json.JSONObject(prefs.getString(key, "{}").orEmpty()) }
+                .getOrElse { org.json.JSONObject() }
+            val entry = org.json.JSONObject()
+                .put("modeId", modeId)
+                .put("variantId", variantId)
+                .put("updatedAt", System.currentTimeMillis())
+            root.put(cleanId, entry)
+            if (root.length() > 250) {
+                val keys = mutableListOf<Pair<String, Long>>()
+                val it = root.keys()
+                while (it.hasNext()) {
+                    val k = it.next()
+                    val ts = root.optJSONObject(k)?.optLong("updatedAt", 0L) ?: 0L
+                    keys.add(k to ts)
+                }
+                keys.sortByDescending { it.second }
+                val trimmed = org.json.JSONObject()
+                for ((k, _) in keys.take(250)) {
+                    trimmed.put(k, root.get(k))
+                }
+                prefs.edit().putString(key, trimmed.toString()).apply()
+            } else {
+                prefs.edit().putString(key, root.toString()).apply()
+            }
+        }
+    }
+
+    fun getSavedConvModel(
+        context: Context,
+        convId: String,
+        accountKey: String = activeAccountKey,
+    ): Pair<Int, String>? {
+        val cleanId = ProjectStoreState.normalizeConvId(convId)
+        if (cleanId.isEmpty()) return null
+        return runCatching {
+            val prefs = context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
+            val raw = prefs.getString(convModelsPrefKey(accountKey), null) ?: return null
+            val entry = org.json.JSONObject(raw).optJSONObject(cleanId) ?: return null
+            val modeId = entry.optInt("modeId", -1)
+            if (modeId <= 0) return null
+            val variantId = entry.optString("variantId", "")
+            modeId to variantId
+        }.getOrNull()
+    }
 }

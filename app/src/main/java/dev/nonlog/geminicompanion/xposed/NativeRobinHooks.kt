@@ -232,6 +232,9 @@ object NativeRobinHooks {
     private var lastMoveSheetRequestMs: Long = 0L
 
     private val autoHighSwitchedScopes: MutableSet<String> = Collections.synchronizedSet(HashSet())
+    private val internalModelSwitchInFlight = AtomicBoolean(false)
+    @Volatile
+    private var lastRestoredModelConvId: String = ""
     private val originalCkuyMap: MutableMap<Any, Any> = Collections.synchronizedMap(WeakHashMap())
     private val usageLimitsVmByActivity: MutableMap<Activity, Any> = Collections.synchronizedMap(WeakHashMap())
     private val hookedSectionToggleClasses: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -3358,14 +3361,34 @@ object NativeRobinHooks {
                 isAccessible = true
             }
 
+            // Record per-conversation model/variant whenever user selects a model in ModeSelectorViewModel
+            module.hook(bdntCtor)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val res = chain.proceed()
+                    runCatching {
+                        if (!internalModelSwitchInFlight.get()) {
+                            val convId = activeConvId
+                            val ctx = appContext
+                            val variantId = (chain.getArg(1) as? String).orEmpty()
+                            val modeId = (chain.getArg(2) as? Int) ?: -1
+                            if (ctx != null && convId.isNotBlank() && modeId > 0) {
+                                CompanionBridge.saveConvModel(ctx, convId, modeId, variantId)
+                                lastRestoredModelConvId = convId
+                                xlog(Log.INFO, "NativeConvModel: saved conv=$convId -> modeId=$modeId variant='$variantId'")
+                            }
+                        }
+                    }
+                    res
+                }
+
             module.hook(invokeSuspend)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
                     val bdnm = chain.proceed() ?: return@intercept null
                     runCatching {
                         val settings = ensureFreshCache()?.first ?: return@runCatching
-                        val targetLevel = settings.normalizedThinkingLevel
-                        if (!settings.enabled || targetLevel == CompanionSettings.LEVEL_OFF) return@runCatching
+                        if (!settings.enabled) return@runCatching
                         if (!bdnmVisibleField.getBoolean(bdnm)) return@runCatching
 
                         val thisBdnp = chain.thisObject ?: return@runCatching
@@ -3380,6 +3403,45 @@ object NativeRobinHooks {
                         }
 
                         val bdsu = bdnmThinkingField.get(bdnm) ?: return@runCatching
+                        val selectedOpt = bdsuSelectedField.get(bdsu)
+                        val curId = if (selectedOpt != null) bdstIdField.getInt(selectedOpt) else -1
+                        val curRouting = if (selectedOpt != null) (bdstRoutingField.get(selectedOpt) as? String).orEmpty() else ""
+                        val curTitle = if (selectedOpt != null) (bdstTitleField.get(selectedOpt) as? String)?.trim().orEmpty() else ""
+                        val modeVm = bdnpVmField.get(thisBdnp) ?: return@runCatching
+
+                        // 1. Per-conversation model restore (Neon vs Carbon) before Auto High runs
+                        val convId = activeConvId
+                        val ctx = appContext
+                        if (ctx != null && convId.isNotBlank() && lastRestoredModelConvId != convId) {
+                            val saved = CompanionBridge.getSavedConvModel(ctx, convId)
+                            lastRestoredModelConvId = convId
+                            if (saved != null) {
+                                val (savedModeId, savedVariantId) = saved
+                                val needsRestore = savedModeId != curId ||
+                                    (savedVariantId.isNotEmpty() && savedVariantId != curRouting)
+                                if (needsRestore) {
+                                    mainHandler.post {
+                                        internalModelSwitchInFlight.set(true)
+                                        try {
+                                            val scope = modeVmScopeField.get(modeVm)
+                                            val dispatcher = modeVmDispatcherField.get(modeVm)
+                                            val block = bdntCtor.newInstance(modeVm, savedVariantId, savedModeId, null)
+                                            launchMethod.invoke(null, scope, dispatcher, 0, block, 2)
+                                            xlog(Log.INFO, "NativeConvModel: restored conv=$convId -> modeId=$savedModeId variant='$savedVariantId' (was modeId=$curId)")
+                                        } catch (e: Throwable) {
+                                            xlog(Log.WARN, "NativeConvModel restore failed: ${e.message}")
+                                        } finally {
+                                            internalModelSwitchInFlight.set(false)
+                                        }
+                                    }
+                                    return@runCatching
+                                }
+                            }
+                        }
+
+                        val targetLevel = settings.normalizedThinkingLevel
+                        if (targetLevel == CompanionSettings.LEVEL_OFF) return@runCatching
+
                         @Suppress("UNCHECKED_CAST")
                         val options = bdsuOptionsField.get(bdsu) as? List<Any?> ?: return@runCatching
                         if (options.isEmpty()) return@runCatching
@@ -3403,13 +3465,9 @@ object NativeRobinHooks {
                             !disabled && matchesTarget(title)
                         } ?: return@runCatching
 
-                        val selectedOpt = bdsuSelectedField.get(bdsu)
-                        val curId = if (selectedOpt != null) bdstIdField.getInt(selectedOpt) else -1
-                        val curTitle = if (selectedOpt != null) (bdstTitleField.get(selectedOpt) as? String)?.trim().orEmpty() else ""
                         val targetId = bdstIdField.getInt(targetOpt)
                         val routingVariantId = (bdstRoutingField.get(targetOpt) as? String).orEmpty()
 
-                        val modeVm = bdnpVmField.get(thisBdnp) ?: return@runCatching
                         val chatCtrl = modeVmChatCtrlField?.get(modeVm)?.toString().orEmpty()
                         // Scope strictly once per (ModeSelectorViewModel, ChatControllerId, targetLevel)
                         // without modeCfgHash so composer/input state changes never re-trigger model switching mid-typing!
@@ -3422,14 +3480,17 @@ object NativeRobinHooks {
 
                         if (autoHighSwitchedScopes.add(scopeKey)) {
                             mainHandler.post {
-                                runCatching {
+                                internalModelSwitchInFlight.set(true)
+                                try {
                                     val scope = modeVmScopeField.get(modeVm)
                                     val dispatcher = modeVmDispatcherField.get(modeVm)
                                     val block = bdntCtor.newInstance(modeVm, routingVariantId, targetId, null)
                                     launchMethod.invoke(null, scope, dispatcher, 0, block, 2)
                                     xlog(Log.INFO, "NativeAutoThinking: silently switched '$curTitle' -> '$targetLevel' ($scopeKey)")
-                                }.onFailure { e ->
+                                } catch (e: Throwable) {
                                     xlog(Log.WARN, "NativeAutoThinking invoke failed: ${e.message}")
+                                } finally {
+                                    internalModelSwitchInFlight.set(false)
                                 }
                             }
                         }
