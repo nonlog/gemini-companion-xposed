@@ -235,6 +235,62 @@ object NativeRobinHooks {
     private val internalModelSwitchInFlight = AtomicBoolean(false)
     @Volatile
     private var lastRestoredModelConvId: String = ""
+    @Volatile
+    private var lastKnownModelId: Int = -1
+    @Volatile
+    private var lastKnownVariantId: String = ""
+    @Volatile
+    private var lastModeSelectorVmRef: java.lang.ref.WeakReference<Any>? = null
+    @Volatile
+    private var convModelRestoreInvoker: ((Any, Int, String) -> Unit)? = null
+
+    private fun onActiveConversationSwitched(prevId: String, newId: String) {
+        val ctx = appContext ?: return
+        if (prevId.isNotBlank() && prevId != newId && lastKnownModelId > 0) {
+            if (CompanionBridge.getSavedConvModel(ctx, prevId) == null) {
+                CompanionBridge.saveConvModel(ctx, prevId, lastKnownModelId, lastKnownVariantId)
+                xlog(Log.INFO, "NativeConvModel: snapshotted prev conv=$prevId -> modeId=$lastKnownModelId variant='$lastKnownVariantId'")
+            }
+        }
+        if (newId.isNotBlank() && newId != prevId) {
+            lastRestoredModelConvId = ""
+            mainHandler.postDelayed({ triggerConvModelRestore(newId) }, 150L)
+        }
+    }
+
+    private fun triggerConvModelRestore(convId: String, explicitVm: Any? = null): Boolean {
+        if (convId.isBlank() || lastRestoredModelConvId == convId) return false
+        val ctx = appContext ?: return false
+        val settings = ensureFreshCache()?.first
+        if (settings != null && !settings.enabled) return false
+        val saved = CompanionBridge.getSavedConvModel(ctx, convId)
+        val vm = explicitVm ?: lastModeSelectorVmRef?.get()
+        val invoker = convModelRestoreInvoker
+        if (saved == null) {
+            lastRestoredModelConvId = convId
+            return false
+        }
+        if (vm == null || invoker == null) return false
+        val (savedModeId, savedVariantId) = saved
+        val curId = lastKnownModelId
+        val curVar = lastKnownVariantId
+        lastRestoredModelConvId = convId
+        if (savedModeId == curId && savedVariantId == curVar) return false
+        mainHandler.post {
+            internalModelSwitchInFlight.set(true)
+            try {
+                invoker.invoke(vm, savedModeId, savedVariantId)
+                lastKnownModelId = savedModeId
+                lastKnownVariantId = savedVariantId
+                xlog(Log.INFO, "NativeConvModel: restored conv=$convId -> modeId=$savedModeId variant='$savedVariantId' (was modeId=$curId variant='$curVar')")
+            } catch (e: Throwable) {
+                xlog(Log.WARN, "NativeConvModel restore failed: ${e.message}")
+            } finally {
+                mainHandler.postDelayed({ internalModelSwitchInFlight.set(false) }, 300L)
+            }
+        }
+        return true
+    }
     private val originalCkuyMap: MutableMap<Any, Any> = Collections.synchronizedMap(WeakHashMap())
     private val usageLimitsVmByActivity: MutableMap<Activity, Any> = Collections.synchronizedMap(WeakHashMap())
     private val hookedSectionToggleClasses: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -1535,6 +1591,7 @@ object NativeRobinHooks {
                                         activeConvId = normId
                                         activeChatTitle = title
                                         if (normId.isNotEmpty() && normId != prevId) {
+                                            onActiveConversationSwitched(prevId, normId)
                                             mainHandler.post { onActiveThreadChanged?.invoke(normId, title) }
                                         }
                                     }
@@ -2123,8 +2180,12 @@ object NativeRobinHooks {
                         val target = syntheticChatTargets[rawE]
                         if (target != null) {
                             if (target.normConvId.isNotEmpty() && !target.normConvId.startsWith("title:")) {
+                                val prevId = activeConvId
                                 activeConvId = target.normConvId
                                 if (target.title.isNotEmpty()) activeChatTitle = target.title
+                                if (target.normConvId != prevId) {
+                                    onActiveConversationSwitched(prevId, target.normConvId)
+                                }
                             }
                             val matched = target.matchedGtgl
                                 ?: knownThreadsByConvId[target.normConvId]?.gtgl
@@ -2147,9 +2208,13 @@ object NativeRobinHooks {
                     } else if (!rawE.isNullOrBlank()) {
                         val normId = ProjectStoreState.normalizeConvId(rawE)
                         if (normId.isNotEmpty()) {
+                            val prevId = activeConvId
                             activeConvId = normId
                             val t = (runCatching { gtglTitleField.get(gtgl) as? String }.getOrNull())?.trim().orEmpty()
                             if (t.isNotEmpty()) activeChatTitle = t
+                            if (normId != prevId) {
+                                onActiveConversationSwitched(prevId, normId)
+                            }
                         }
                     }
                     chain.proceed()
@@ -3361,7 +3426,66 @@ object NativeRobinHooks {
                 isAccessible = true
             }
 
-            // Record per-conversation model/variant whenever user selects a model in ModeSelectorViewModel
+            // Capture live ModeSelectorViewModel instance and register restore invoker
+            convModelRestoreInvoker = { vm, modeId, variantId ->
+                val scope = modeVmScopeField.get(vm)
+                val dispatcher = modeVmDispatcherField.get(vm)
+                val block = bdntCtor.newInstance(vm, variantId, modeId, null)
+                launchMethod.invoke(null, scope, dispatcher, 0, block, 2)
+            }
+            runCatching {
+                vmCtor.isAccessible = true
+                module.hook(vmCtor)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val res = chain.proceed()
+                        chain.thisObject?.let { vm ->
+                            lastModeSelectorVmRef = java.lang.ref.WeakReference(vm)
+                        }
+                        res
+                    }
+            }
+
+            // Hook Model Repository set-model method: akhj.g(int modeId, boolean isExplicit, String variantId, Continuation)
+            // This captures ALL model switches (Neon / Carbon / Pro / Flash) AND thinking-level switches!
+            runCatching {
+                val modelRepoClass = vmCtor.parameterTypes[3]
+                val setModeMethod = modelRepoClass.declaredMethods.firstOrNull { m ->
+                    !Modifier.isStatic(m.modifiers) &&
+                        m.parameterCount == 4 &&
+                        m.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                        m.parameterTypes[1] == Boolean::class.javaPrimitiveType &&
+                        m.parameterTypes[2] == String::class.java
+                }?.apply { isAccessible = true }
+                if (setModeMethod != null) {
+                    module.hook(setModeMethod)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept { chain ->
+                            runCatching {
+                                val modeId = (chain.getArg(0) as? Int) ?: -1
+                                val isExplicit = (chain.getArg(1) as? Boolean) ?: false
+                                val variantId = (chain.getArg(2) as? String).orEmpty()
+                                if (modeId > 0) {
+                                    lastKnownModelId = modeId
+                                    lastKnownVariantId = variantId
+                                    val convId = activeConvId
+                                    val ctx = appContext
+                                    if (isExplicit && !internalModelSwitchInFlight.get() && ctx != null && convId.isNotBlank()) {
+                                        CompanionBridge.saveConvModel(ctx, convId, modeId, variantId)
+                                        lastRestoredModelConvId = convId
+                                        xlog(Log.INFO, "NativeConvModel: saved conv=$convId -> modeId=$modeId variant='$variantId' (via ${modelRepoClass.name}.${setModeMethod.name})")
+                                    }
+                                }
+                            }
+                            chain.proceed()
+                        }
+                    xlog(Log.INFO, "Installed NativeConvModel repo hook (${modelRepoClass.name}.${setModeMethod.name})")
+                }
+            }.onFailure { e ->
+                xlog(Log.WARN, "NativeConvModel repo hook skipped: ${e.message}")
+            }
+
+            // Also keep bero.<init> hook as secondary capture for explicit thinking-level picks
             module.hook(bdntCtor)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept { chain ->
@@ -3373,6 +3497,8 @@ object NativeRobinHooks {
                             val variantId = (chain.getArg(1) as? String).orEmpty()
                             val modeId = (chain.getArg(2) as? Int) ?: -1
                             if (ctx != null && convId.isNotBlank() && modeId > 0) {
+                                lastKnownModelId = modeId
+                                lastKnownVariantId = variantId
                                 CompanionBridge.saveConvModel(ctx, convId, modeId, variantId)
                                 lastRestoredModelConvId = convId
                                 xlog(Log.INFO, "NativeConvModel: saved conv=$convId -> modeId=$modeId variant='$variantId'")
@@ -3408,35 +3534,16 @@ object NativeRobinHooks {
                         val curRouting = if (selectedOpt != null) (bdstRoutingField.get(selectedOpt) as? String).orEmpty() else ""
                         val curTitle = if (selectedOpt != null) (bdstTitleField.get(selectedOpt) as? String)?.trim().orEmpty() else ""
                         val modeVm = bdnpVmField.get(thisBdnp) ?: return@runCatching
+                        lastModeSelectorVmRef = java.lang.ref.WeakReference(modeVm)
+                        if (curId > 0) {
+                            lastKnownModelId = curId
+                            lastKnownVariantId = curRouting
+                        }
 
                         // 1. Per-conversation model restore (Neon vs Carbon) before Auto High runs
                         val convId = activeConvId
-                        val ctx = appContext
-                        if (ctx != null && convId.isNotBlank() && lastRestoredModelConvId != convId) {
-                            val saved = CompanionBridge.getSavedConvModel(ctx, convId)
-                            lastRestoredModelConvId = convId
-                            if (saved != null) {
-                                val (savedModeId, savedVariantId) = saved
-                                val needsRestore = savedModeId != curId ||
-                                    (savedVariantId.isNotEmpty() && savedVariantId != curRouting)
-                                if (needsRestore) {
-                                    mainHandler.post {
-                                        internalModelSwitchInFlight.set(true)
-                                        try {
-                                            val scope = modeVmScopeField.get(modeVm)
-                                            val dispatcher = modeVmDispatcherField.get(modeVm)
-                                            val block = bdntCtor.newInstance(modeVm, savedVariantId, savedModeId, null)
-                                            launchMethod.invoke(null, scope, dispatcher, 0, block, 2)
-                                            xlog(Log.INFO, "NativeConvModel: restored conv=$convId -> modeId=$savedModeId variant='$savedVariantId' (was modeId=$curId)")
-                                        } catch (e: Throwable) {
-                                            xlog(Log.WARN, "NativeConvModel restore failed: ${e.message}")
-                                        } finally {
-                                            internalModelSwitchInFlight.set(false)
-                                        }
-                                    }
-                                    return@runCatching
-                                }
-                            }
+                        if (convId.isNotBlank() && triggerConvModelRestore(convId, explicitVm = modeVm)) {
+                            return@runCatching
                         }
 
                         val targetLevel = settings.normalizedThinkingLevel
