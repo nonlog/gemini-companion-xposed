@@ -100,6 +100,44 @@ data class CompanionSettings(
             QuickMentionPreset("gemini_dev", "Gemini Dev", listOf("Gemini Dev")),
         )
 
+        fun renameToolAcrossPresets(
+            presets: List<QuickMentionPreset>,
+            oldName: String,
+            newName: String,
+        ): List<QuickMentionPreset> {
+            val oldClean = oldName.trim().replace(Regex("^@+"), "").replace(Regex("\\s+"), " ").trim()
+            val newClean = newName.trim().replace(Regex("^@+"), "").replace(Regex("\\s+"), " ").trim()
+            val oldNorm = normalizeMentionName(oldClean)
+            if (oldNorm.isEmpty() || newClean.isEmpty()) return presets
+            val regex = Regex(Regex.escape(oldClean), RegexOption.IGNORE_CASE)
+            return presets.map { preset ->
+                var changed = false
+                val seen = HashSet<String>()
+                val nextTools = ArrayList<String>(preset.tools.size)
+                for (t in preset.tools) {
+                    val isHit = normalizeMentionName(t) == oldNorm
+                    if (isHit) changed = true
+                    val replaced = if (isHit) newClean else t
+                    val norm = normalizeMentionName(replaced)
+                    if (norm.isNotEmpty() && seen.add(norm)) {
+                        nextTools.add(replaced)
+                    }
+                }
+                if (!changed) {
+                    preset
+                } else {
+                    val oldAutoLabel = preset.tools.joinToString(" + ")
+                    val curLabel = preset.label.trim()
+                    val nextLabel = if (curLabel.isEmpty() || curLabel == oldAutoLabel) {
+                        nextTools.joinToString(" + ")
+                    } else {
+                        curLabel.replace(regex, newClean)
+                    }
+                    preset.copy(label = nextLabel, tools = nextTools)
+                }
+            }
+        }
+
         fun normalizeQuickMentionPresets(raw: List<QuickMentionPreset>?): List<QuickMentionPreset> {
             if (raw.isNullOrEmpty()) return defaultQuickMentionPresets()
             val out = ArrayList<QuickMentionPreset>(raw.size)

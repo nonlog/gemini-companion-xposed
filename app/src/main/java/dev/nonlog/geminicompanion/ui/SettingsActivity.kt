@@ -20,6 +20,8 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,6 +35,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -45,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -128,10 +132,11 @@ class SettingsActivity : ComponentActivity() {
     private var aiRenameModel by mutableStateOf(CompanionSettings.DEFAULT_AUTO_RENAME_MODEL)
     private var aiRenameTesting by mutableStateOf(false)
     private var aiRenameStatusMsg by mutableStateOf("")
-    private var quickMentionText by mutableStateOf(
-        CompanionSettings.formatQuickMentionPresetsText(CompanionSettings.defaultQuickMentionPresets())
-    )
     private var quickMentionStatusMsg by mutableStateOf("")
+    private var renamingToolOldName by mutableStateOf<String?>(null)
+    private var renamingToolDraft by mutableStateOf("")
+    private var addingToolPresetIdx by mutableStateOf<Int?>(null)
+    private var addingToolDraft by mutableStateOf("")
 
     private val importLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@registerForActivityResult
@@ -214,7 +219,6 @@ class SettingsActivity : ComponentActivity() {
         aiRenameUrl = settings.autoRenameApiUrl
         aiRenameKey = settings.autoRenameApiKey
         aiRenameModel = settings.normalizedAutoRenameModel
-        quickMentionText = CompanionSettings.formatQuickMentionPresetsText(settings.normalizedQuickMentionPresets)
     }
 
     private fun updateSettings(transform: (CompanionSettings) -> CompanionSettings) {
@@ -287,6 +291,7 @@ class SettingsActivity : ComponentActivity() {
         }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun SettingsScreen() {
         Column(
@@ -424,21 +429,232 @@ class SettingsActivity : ComponentActivity() {
             }
 
             GeminiSectionCard(title = "Quick @ Tool Presets") {
+                val activePresets = settings.normalizedQuickMentionPresets
+                val poolTools = buildList {
+                    val seen = HashSet<String>()
+                    for (p in activePresets) {
+                        for (t in p.tools) {
+                            val norm = CompanionSettings.normalizeMentionName(t)
+                            if (norm.isNotEmpty() && seen.add(norm)) add(t)
+                        }
+                    }
+                }
+                fun savePresetList(next: List<dev.nonlog.geminicompanion.model.QuickMentionPreset>, msg: String) {
+                    val cleaned = next
+                        .filter { it.tools.isNotEmpty() }
+                        .mapIndexed { idx, p ->
+                            p.copy(
+                                id = p.id.ifBlank { "preset_${idx + 1}" },
+                                label = p.tools.joinToString(" + "),
+                            )
+                        }
+                    if (cleaned.isNotEmpty()) {
+                        updateSettings { it.copy(quickMentionPresets = cleaned) }
+                        quickMentionStatusMsg = msg
+                    }
+                }
+
                 Text(
-                    text = "One preset per line: Label: Tool 1, Tool 2. Line 1 is triggered directly on long-press.",
+                    text = "Tap any tool below to rename it across all presets at once. #1 triggers on long-press.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                OutlinedTextField(
-                    value = quickMentionText,
-                    onValueChange = { quickMentionText = it },
-                    label = { Text("Presets") },
-                    placeholder = { Text("Executor + Gemini Dev: Executor, Gemini Dev") },
-                    minLines = 3,
-                    maxLines = 6,
+
+                // Tool Pool (1-tap batch rename across ALL presets)
+                Surface(
                     shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.fillMaxWidth(),
-                )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "Tools (tap to batch rename)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            for (tool in poolTools) {
+                                Surface(
+                                    onClick = {
+                                        renamingToolOldName = tool
+                                        renamingToolDraft = tool
+                                    },
+                                    shape = RoundedCornerShape(99.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                ) {
+                                    Text(
+                                        text = "@$tool ✎",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Preset Cards
+                activePresets.forEachIndexed { idx, preset ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = preset.tools.joinToString(" + "),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (idx == 0) {
+                                        Surface(
+                                            shape = RoundedCornerShape(99.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                        ) {
+                                            Text(
+                                                text = "#1",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    if (idx > 0) {
+                                        TextButton(
+                                            onClick = {
+                                                val mut = activePresets.toMutableList()
+                                                val tmp = mut[idx - 1]
+                                                mut[idx - 1] = mut[idx]
+                                                mut[idx] = tmp
+                                                savePresetList(mut, "Reordered presets")
+                                            },
+                                            modifier = Modifier.height(30.dp),
+                                        ) { Text("↑", fontSize = 13.sp) }
+                                    }
+                                    if (idx < activePresets.lastIndex) {
+                                        TextButton(
+                                            onClick = {
+                                                val mut = activePresets.toMutableList()
+                                                val tmp = mut[idx + 1]
+                                                mut[idx + 1] = mut[idx]
+                                                mut[idx] = tmp
+                                                savePresetList(mut, "Reordered presets")
+                                            },
+                                            modifier = Modifier.height(30.dp),
+                                        ) { Text("↓", fontSize = 13.sp) }
+                                    }
+                                    if (activePresets.size > 1) {
+                                        TextButton(
+                                            onClick = {
+                                                val mut = activePresets.toMutableList()
+                                                mut.removeAt(idx)
+                                                savePresetList(mut, "Deleted preset")
+                                            },
+                                            modifier = Modifier.height(30.dp),
+                                        ) { Text("×", fontSize = 14.sp) }
+                                    }
+                                }
+                            }
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                val selectedNorms = preset.tools.map { CompanionSettings.normalizeMentionName(it) }.toSet()
+                                for (t in preset.tools) {
+                                    Surface(
+                                        onClick = {
+                                            if (preset.tools.size > 1) {
+                                                val mut = activePresets.toMutableList()
+                                                val nextTools = preset.tools.filterNot {
+                                                    CompanionSettings.normalizeMentionName(it) == CompanionSettings.normalizeMentionName(t)
+                                                }
+                                                mut[idx] = preset.copy(tools = nextTools)
+                                                savePresetList(mut, "Removed @$t")
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(99.dp),
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                                    ) {
+                                        Text(
+                                            text = if (preset.tools.size > 1) "@$t ×" else "@$t",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                                for (poolTool in poolTools) {
+                                    if (selectedNorms.contains(CompanionSettings.normalizeMentionName(poolTool))) continue
+                                    Surface(
+                                        onClick = {
+                                            val mut = activePresets.toMutableList()
+                                            mut[idx] = preset.copy(tools = preset.tools + poolTool)
+                                            savePresetList(mut, "Added @$poolTool")
+                                        },
+                                        shape = RoundedCornerShape(99.dp),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    ) {
+                                        Text(
+                                            text = "+ $poolTool",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    onClick = {
+                                        addingToolPresetIdx = idx
+                                        addingToolDraft = ""
+                                    },
+                                    shape = RoundedCornerShape(99.dp),
+                                    color = Color.Transparent,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                                ) {
+                                    Text(
+                                        text = "+ Tool",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (quickMentionStatusMsg.isNotBlank()) {
                     Text(
                         text = quickMentionStatusMsg,
@@ -446,6 +662,7 @@ class SettingsActivity : ComponentActivity() {
                         color = MaterialTheme.colorScheme.primary,
                     )
                 }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -453,7 +670,6 @@ class SettingsActivity : ComponentActivity() {
                     OutlinedButton(
                         onClick = {
                             val defaults = CompanionSettings.defaultQuickMentionPresets()
-                            quickMentionText = CompanionSettings.formatQuickMentionPresetsText(defaults)
                             updateSettings { it.copy(quickMentionPresets = defaults) }
                             quickMentionStatusMsg = "Reset to default presets (${defaults.size})"
                         },
@@ -464,10 +680,8 @@ class SettingsActivity : ComponentActivity() {
                     }
                     FilledTonalButton(
                         onClick = {
-                            val parsed = CompanionSettings.parseQuickMentionPresetsText(quickMentionText)
-                            quickMentionText = CompanionSettings.formatQuickMentionPresetsText(parsed)
-                            updateSettings { it.copy(quickMentionPresets = parsed) }
-                            quickMentionStatusMsg = "Saved ${parsed.size} presets"
+                            addingToolPresetIdx = activePresets.size
+                            addingToolDraft = ""
                         },
                         shape = RoundedCornerShape(99.dp),
                         colors = ButtonDefaults.filledTonalButtonColors(
@@ -476,8 +690,102 @@ class SettingsActivity : ComponentActivity() {
                         ),
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Save Presets", fontWeight = FontWeight.Medium)
+                        Text("+ Add Preset", fontWeight = FontWeight.Medium)
                     }
+                }
+
+                // Batch-rename tool dialog
+                val oldTool = renamingToolOldName
+                if (oldTool != null) {
+                    AlertDialog(
+                        onDismissRequest = { renamingToolOldName = null },
+                        title = { Text("Rename @$oldTool") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = "Updates @$oldTool and all preset labels everywhere at once.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                OutlinedTextField(
+                                    value = renamingToolDraft,
+                                    onValueChange = { renamingToolDraft = it },
+                                    singleLine = true,
+                                    label = { Text("New tool name") },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    val next = CompanionSettings.renameToolAcrossPresets(activePresets, oldTool, renamingToolDraft)
+                                    updateSettings { it.copy(quickMentionPresets = next) }
+                                    quickMentionStatusMsg = "Renamed @$oldTool → @${renamingToolDraft.trim()}"
+                                    renamingToolOldName = null
+                                },
+                                shape = RoundedCornerShape(99.dp),
+                            ) { Text("Rename All") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { renamingToolOldName = null }) { Text("Cancel") }
+                        },
+                    )
+                }
+
+                // Add tool / add new preset dialog
+                val addIdx = addingToolPresetIdx
+                if (addIdx != null) {
+                    val isNewPreset = addIdx >= activePresets.size
+                    AlertDialog(
+                        onDismissRequest = { addingToolPresetIdx = null },
+                        title = { Text(if (isNewPreset) "New @ Preset" else "Add Tool") },
+                        text = {
+                            OutlinedTextField(
+                                value = addingToolDraft,
+                                onValueChange = { addingToolDraft = it },
+                                singleLine = true,
+                                label = { Text("Tool name(s), comma-separated") },
+                                placeholder = { Text("e.g. Log Dev, Marble Dev") },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    val parts = addingToolDraft
+                                        .split(Regex("[,，+]+"))
+                                        .map { it.trim().replace(Regex("^@+"), "").trim() }
+                                        .filter { it.isNotEmpty() }
+                                    if (parts.isNotEmpty()) {
+                                        val mut = activePresets.toMutableList()
+                                        if (isNewPreset) {
+                                            mut.add(
+                                                dev.nonlog.geminicompanion.model.QuickMentionPreset(
+                                                    id = "preset_${System.currentTimeMillis()}",
+                                                    label = parts.joinToString(" + "),
+                                                    tools = parts,
+                                                )
+                                            )
+                                            savePresetList(mut, "Added preset: ${parts.joinToString(" + ")}")
+                                        } else {
+                                            val cur = mut[addIdx]
+                                            val merged = (cur.tools + parts).distinctBy { CompanionSettings.normalizeMentionName(it) }
+                                            mut[addIdx] = cur.copy(tools = merged)
+                                            savePresetList(mut, "Added ${parts.joinToString(", ")}")
+                                        }
+                                    }
+                                    addingToolPresetIdx = null
+                                },
+                                shape = RoundedCornerShape(99.dp),
+                            ) { Text("Add") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { addingToolPresetIdx = null }) { Text("Cancel") }
+                        },
+                    )
                 }
             }
 
