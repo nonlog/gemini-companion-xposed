@@ -215,7 +215,8 @@ data class ProjectStoreState(
         }
         val finalTitle = cleanTitle.ifEmpty { "Chat ${normId.take(6)}" }
         val href = if (normId.startsWith("title:")) "/app" else "/app/$normId"
-        val newItem = ProjectChatItem(convId = normId, href = href, title = finalTitle, addedAt = nowMs)
+        val effectiveAddedAt = maxOf(nowMs, (removedChats[normId] ?: 0L) + 1L)
+        val newItem = ProjectChatItem(convId = normId, href = href, title = finalTitle, addedAt = effectiveAddedAt)
 
         // Move semantics: remove from all projects first (matching both convId and title key)
         val normTitleLower = finalTitle.lowercase(Locale.US)
@@ -336,6 +337,14 @@ data class ProjectStoreState(
         val deduplicated = mutable.mapIndexed { fIdx, folder ->
             val kept = folder.items.filter { it -> winnerFolderIdxByConv[it.convId]?.first == fIdx }
             if (kept.size == folder.items.size) folder else folder.copy(items = kept)
+        }
+        // Prune superseded tombstones for surviving chats & folders so stale devices never resurrect them
+        for (folder in deduplicated) {
+            mergedDeleted.remove(folder.id)
+            mergedDeleted.remove(tombstoneNameKey(folder.name))
+            for (it in folder.items) {
+                mergedRemoved.remove(it.convId)
+            }
         }
         return copy(
             projects = deduplicated,

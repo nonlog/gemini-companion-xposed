@@ -1625,29 +1625,9 @@ object NativeRobinHooks {
                                         }
                                     }
                                 }
-                                val vanishedIds = RobinDexResolver.detectVanishedThreadIds(
-                                    prevOrderedIds = lastSeenRecentsOrderedIds,
-                                    curIds = seenNormIds,
-                                    hasLoaderTail = recentsHasLoaderTail,
-                                )
-                                for (vanishedCid in vanishedIds) {
-                                    val lastPruned = recentlyPrunedAtMs[vanishedCid] ?: 0L
-                                    if (nowUptime - lastPruned < 5_000L) continue
-                                    val oldKt = knownThreadsByConvId.remove(vanishedCid)
-                                    val inProject = cachedProjects?.findProjectForChat(
-                                        vanishedCid,
-                                        oldKt?.title.orEmpty(),
-                                    ) != null
-                                    if (inProject) {
-                                        recentlyPrunedAtMs[vanishedCid] = nowUptime
-                                        val rawId = oldKt?.rawThreadId?.takeIf { it.isNotBlank() } ?: vanishedCid
-                                        val title = oldKt?.title.orEmpty()
-                                        xlog(Log.INFO, "Auto-pruned vanished conversation $vanishedCid from Project")
-                                        mainHandler.post {
-                                            onRemoveThreadFromProject?.invoke(rawId, title)
-                                        }
-                                    }
-                                }
+                                // Do NOT speculatively auto-prune chats that temporarily disappear from
+                                // Recents during pagination, filtering, or reload — that poisons WebDAV
+                                // removedChats tombstones and wipes valid project assignments across devices.
                                 lastSeenRecentsOrderedIds = ArrayList(seenNormIds)
                                 val pendingNew = pendingNewChatTarget
                                 if (pendingNew != null) {
