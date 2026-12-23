@@ -161,7 +161,7 @@ data class RobinHookMap(
     }.toString()
 
     companion object {
-        const val SCHEMA_VERSION = 10
+        const val SCHEMA_VERSION = 11
 
         fun fromJsonString(raw: String): RobinHookMap? = runCatching {
             val o = JSONObject(raw)
@@ -707,7 +707,17 @@ object RobinDexResolver {
             val uiStateName = warnSingle("uiState")
             val sectionHeaderName = warnSingle("sectionHeader")
             val quickLinkName = warnSingle("quickLink")
-            val quickLinkEnumName = warnSingle("quickLinkEnum")
+            val quickLinkEnumName = optSingle("quickLinkEnum").ifEmpty {
+                if (quickLinkName.isNotEmpty()) {
+                    runCatching {
+                        Class.forName(quickLinkName, false, cl).declaredFields
+                            .firstOrNull { !Modifier.isStatic(it.modifiers) && it.type.isEnum }
+                            ?.type?.name.orEmpty()
+                    }.getOrDefault("")
+                } else {
+                    ""
+                }
+            }.ifEmpty { warnSingle("quickLinkEnum") }
             val folderItemName = warnSingle("folderItem")
             val threadItemName = warnSingle("threadItem")
             val spacerItemName = optSingle("spacerItem")
@@ -867,11 +877,37 @@ object RobinDexResolver {
             }.getOrDefault("")
 
             // Compose Thread Menu & Legacy Sheet
-            val composeThreadMenuClass = optSingle("composeThreadMenu")
+            val composeThreadMenuClass = optSingle("composeThreadMenu").ifEmpty {
+                if (sideNavComposeName.isNotEmpty()) {
+                    runCatching {
+                        val callees = kit.findMethod {
+                            matcher { declaredClass(sideNavComposeName) }
+                        }.asSequence()
+                            .flatMap { it.invokes.asSequence() }
+                            .map { it.className }
+                            .filter { it.isNotEmpty() && !it.startsWith("java.") && !it.startsWith("android.") && !it.startsWith("kotlin.") }
+                            .distinct()
+                            .toList()
+                        callees.firstOrNull { clsName ->
+                            runCatching {
+                                Class.forName(clsName, false, cl).declaredMethods.any { m ->
+                                    Modifier.isStatic(m.modifiers) &&
+                                        m.parameterCount >= 6 &&
+                                        m.parameterTypes[0] == List::class.java &&
+                                        m.parameterTypes[1] == Boolean::class.javaPrimitiveType
+                                }
+                            }.getOrDefault(false)
+                        }.orEmpty()
+                    }.getOrDefault("")
+                } else {
+                    ""
+                }
+            }
             val composeThreadMenuMethod = if (composeThreadMenuClass.isNotEmpty()) {
                 runCatching {
                     Class.forName(composeThreadMenuClass, false, cl).declaredMethods.firstOrNull { m ->
-                        m.parameterCount >= 6 &&
+                        Modifier.isStatic(m.modifiers) &&
+                            m.parameterCount >= 6 &&
                             m.parameterTypes[0] == List::class.java &&
                             m.parameterTypes[1] == Boolean::class.javaPrimitiveType
                     }?.name.orEmpty()
