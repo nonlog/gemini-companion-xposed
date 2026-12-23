@@ -1174,9 +1174,13 @@ object NativeRobinHooks {
                     it.parameterTypes[1] == Int::class.javaPrimitiveType
             }?.apply { isAccessible = true }
 
-            val newProjectEnum = ckunClass.enumConstants?.firstOrNull { (it as? Enum<*>)?.name == "NEW_SUPERPROJECT" }
-                ?: error("NEW_SUPERPROJECT enum constant missing on ${ckunClass.name}")
-            val newChatEnum = ckunClass.enumConstants?.firstOrNull { (it as? Enum<*>)?.name == "NEW_CHAT" }
+            val enumConsts = ckunClass.enumConstants?.filterIsInstance<Enum<*>>().orEmpty()
+            val newProjectEnum = enumConsts.firstOrNull { it.name == "NEW_SUPERPROJECT" }
+                ?: enumConsts.firstOrNull { it.name.contains("PROJECT", ignoreCase = true) }
+                ?: enumConsts.firstOrNull()
+                ?: error("No enum constants found on ${ckunClass.name}")
+            val newChatEnum = enumConsts.firstOrNull { it.name == "NEW_CHAT" }
+                ?: enumConsts.firstOrNull { it.name.contains("NEW_CHAT", ignoreCase = true) }
 
             val ckuoTypeField = ckuoClass.instanceFieldsOfType(ckunClass).first()
             val ckuoBoolFields = ckuoClass.instanceFieldsOfType(Boolean::class.javaPrimitiveType)
