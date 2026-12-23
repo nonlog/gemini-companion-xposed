@@ -90,8 +90,16 @@ object ProjectIconCatalog {
         ProjectIconSpec(62, "cloud_done", "Verified Cloud", 1, listOf("M413.38 580l-63.69-63.69q-8.92-8.92-20.88-9.12-11.96-0.19-21.27 9.12-9.31 9.31-9.31 21.38 0 12.08 9.31 21.39l81.15 81.77q10.85 10.84 25.31 10.84 14.46 0 25.31-10.84l165.15-165.16q8.92-8.92 9.12-21.5 0.19-12.57-9.12-21.88-9.31-9.31-21.69-9.31t-21.69 9.31L413.38 580ZM260 780q-82.92 0-141.46-57.62Q60 664.77 60 581.85q0-73.39 47-130.54 47-57.16 119.92-67.62Q246.15 294 317.12 237q70.96-57 162.88-57 108.54 0 184.27 75.73T740 440v20h12.31q63.23 4.92 105.46 50.85Q900 556.77 900 620q0 66.92-46.54 113.46Q806.92 780 740 780H260Zm0-60h480q42 0 71-29t29-71q0-42-29-71t-71-29h-60v-80q0-83-58.5-141.5T480 240q-83 0-141.5 58.5T280 440h-20q-58 0-99 41t-41 99q0 58 41 99t99 41Zm220-240Z")),
     )
 
+    val PLUS_NAV_ICON = ProjectIconSpec(
+        100,
+        "plus",
+        "Add",
+        1,
+        listOf("M450,510H200q-12.75,0-21.38-8.62T170,480t8.62-21.38T200,450h250V200q0-12.75 8.62-21.38T480,170t21.38,8.62T510,200v250h250q12.75,0 21.38,8.62T790,480t-8.62,21.38T760,510H510v250q0,12.75-8.62,21.38T480,790t-21.38-8.62T450,760V510Z"),
+    )
+
     private val BY_KEY: Map<String, ProjectIconSpec> = ALL.associateBy { it.key }
-    private val BY_SYNTHETIC_ID: Map<Int, ProjectIconSpec> = ALL.associateBy { it.syntheticResId }
+    private val BY_SYNTHETIC_ID: Map<Int, ProjectIconSpec> = (ALL + PLUS_NAV_ICON).associateBy { it.syntheticResId }
     private val bitmapCache = ConcurrentHashMap<String, Bitmap>()
 
     private val ALIASES: Map<String, String> = mapOf(

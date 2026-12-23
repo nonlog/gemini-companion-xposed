@@ -1730,7 +1730,12 @@ object NativeRobinHooks {
                         }
 
                         val projectChildren = ArrayList<Any>()
-                        projectChildren.add(buildQuickLink(newProjectEnum, foundNewChat ?: anyQuickLinkTemplate))
+                        val newProjId = "gxu_nav_new_project"
+                        if (isComposePainterIconHookActive) {
+                            customProjectDrawableById[newProjId] = ProjectIconCatalog.PLUS_NAV_ICON.syntheticResId
+                        }
+                        val newProjGtak = buildGtak(newProjId, "New project", 1, hasUnread = false)
+                        projectChildren.add(ckuvCtor.newInstance(false, newProjGtak, 7, false))
                         val nextHighlightedLabels = HashSet<String>()
                         val pendingTitleUpdates = HashMap<String, String>()
                         val activeChatGenerating = activeConvId.isNotEmpty() &&
@@ -2135,6 +2140,10 @@ object NativeRobinHooks {
                     val id = if (gtak != null) gtakIdField.get(gtak) as? String else null
                     if (id == "gxu_nav_connectors") {
                         mainHandler.post { triggerConnectorsSettings() }
+                        return@intercept null
+                    }
+                    if (id == "gxu_nav_new_project") {
+                        mainHandler.post { onNewProjectClicked?.invoke() }
                         return@intercept null
                     }
                     if (id == "gxu_nav_more") {
