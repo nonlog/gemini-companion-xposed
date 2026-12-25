@@ -2283,6 +2283,20 @@ object NativeRobinHooks {
                         } else if (arg.javaClass == ckuvClass) {
                             val gtak = ckuvFieldB.get(arg)
                             val id = if (gtak != null) gtakIdField.get(gtak) as? String else null
+                            if (id == "gxu_nav_new_project" || id == "gxu_nav_connectors" || id == "gxu_nav_more") {
+                                val isShortClick = cktqObjFields.any { f ->
+                                    runCatching { ckvqClass.isInstance(f.get(chain.thisObject)) }.getOrDefault(false)
+                                }
+                                if (isShortClick) {
+                                    when (id) {
+                                        "gxu_nav_new_project" -> mainHandler.post { onNewProjectClicked?.invoke() }
+                                        "gxu_nav_connectors" -> mainHandler.post { triggerConnectorsSettings() }
+                                        "gxu_nav_more" -> mainHandler.post { onMoreNavClicked?.invoke() }
+                                    }
+                                }
+                                // Never leak synthetic nav IDs into Google's native notebook long-press handler
+                                return@intercept hvudUnit
+                            }
                             if (id != null && id.startsWith("gxu_proj_")) {
                                 val projId = id.removePrefix("gxu_proj_")
                                 val isShortClick = cktqObjFields.any { f ->

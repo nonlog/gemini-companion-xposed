@@ -209,7 +209,8 @@ class SettingsActivity : ComponentActivity() {
 
     private fun refreshAll() {
         settings = CompanionBridge.loadSettings(this)
-        projects = CompanionBridge.loadProjects(this)
+        val acctKey = CompanionBridge.getLastActiveAccountKey(this)
+        projects = CompanionBridge.loadProjects(this, acctKey)
         quota = CompanionBridge.loadQuota(this)
         heartbeat = CompanionBridge.getHeartbeatStatus(this)
         davUrl = settings.webdavUrl
@@ -244,13 +245,15 @@ class SettingsActivity : ComponentActivity() {
         }
         davSyncing = true
         davStatusMsg = "Syncing with WebDAV…"
+        val acctKey = CompanionBridge.getLastActiveAccountKey(this)
         syncExecutor.execute {
-            val res = WebDavSyncClient.sync(next, projects)
+            val localProjects = CompanionBridge.loadProjects(this, acctKey)
+            val res = WebDavSyncClient.sync(next, localProjects, acctKey)
             runOnUiThread {
                 davSyncing = false
                 if (res.ok && res.mergedState != null) {
                     projects = res.mergedState
-                    CompanionBridge.saveProjects(this, res.mergedState)
+                    CompanionBridge.saveProjects(this, res.mergedState, acctKey)
                     val stamped = next.copy(webdavLastSyncAt = System.currentTimeMillis())
                     settings = stamped
                     CompanionBridge.saveSettings(this, stamped)

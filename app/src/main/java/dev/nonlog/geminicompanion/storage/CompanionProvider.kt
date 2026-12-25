@@ -49,14 +49,19 @@ class CompanionProvider : ContentProvider() {
             METHOD_SET_PROJECTS -> {
                 if (arg != null) {
                     val acctKey = extras?.getString(KEY_ACCOUNT_ID)
-                    val (jsonKey, tsKey) = resolveProjectKeys(acctKey)
+                    val cleanAcct = normalizeAccountKey(acctKey)
+                    val (jsonKey, tsKey) = resolveProjectKeys(cleanAcct)
                     val now = extras?.getLong(KEY_TIMESTAMP, 0L)?.takeIf { it > 0L } ?: System.currentTimeMillis()
-                    prefs.edit()
-                        .putString(jsonKey, arg)
-                        .putLong(tsKey, now)
-                        .apply()
+                    prefs.edit().apply {
+                        putString(jsonKey, arg)
+                        putLong(tsKey, now)
+                        if (cleanAcct.isNotEmpty()) putString(PREF_ACTIVE_ACCOUNT, cleanAcct)
+                    }.apply()
                     out.putBoolean(KEY_OK, true)
                 }
+            }
+            METHOD_GET_ACTIVE_ACCOUNT -> {
+                out.putString(KEY_ACCOUNT_ID, prefs.getString(PREF_ACTIVE_ACCOUNT, "").orEmpty())
             }
             METHOD_GET_QUOTA -> {
                 out.putString(KEY_JSON, prefs.getString(PREF_QUOTA, ""))
@@ -145,6 +150,7 @@ class CompanionProvider : ContentProvider() {
         const val PREF_QUOTA_AT = "quota_updated_at"
         const val PREF_HEARTBEAT_AT = "heartbeat_at"
         const val PREF_HEARTBEAT_PROCESS = "heartbeat_process"
+        const val PREF_ACTIVE_ACCOUNT = "active_account"
 
         const val METHOD_GET_SETTINGS = "get_settings"
         const val METHOD_SET_SETTINGS = "set_settings"
@@ -154,6 +160,7 @@ class CompanionProvider : ContentProvider() {
         const val METHOD_SET_QUOTA = "set_quota"
         const val METHOD_HEARTBEAT = "heartbeat"
         const val METHOD_GET_STATUS = "get_status"
+        const val METHOD_GET_ACTIVE_ACCOUNT = "get_active_account"
 
         const val KEY_JSON = "json"
         const val KEY_OK = "ok"
@@ -189,14 +196,17 @@ class CompanionSyncReceiver : BroadcastReceiver() {
             }
             CompanionProvider.KIND_PROJECTS -> {
                 val json = intent.getStringExtra(CompanionProvider.EXTRA_JSON) ?: return
-                val acctKey = intent.getStringExtra(CompanionProvider.EXTRA_ACCOUNT_ID)
+                val acctKey = CompanionProvider.normalizeAccountKey(
+                    intent.getStringExtra(CompanionProvider.EXTRA_ACCOUNT_ID)
+                )
                 val (jsonKey, tsKey) = CompanionProvider.resolveProjectKeys(acctKey)
                 val curTs = prefs.getLong(tsKey, 0L)
                 if (incomingTs >= curTs) {
-                    prefs.edit()
-                        .putString(jsonKey, json)
-                        .putLong(tsKey, incomingTs)
-                        .apply()
+                    prefs.edit().apply {
+                        putString(jsonKey, json)
+                        putLong(tsKey, incomingTs)
+                        if (acctKey.isNotEmpty()) putString(CompanionProvider.PREF_ACTIVE_ACCOUNT, acctKey)
+                    }.apply()
                     changed = true
                 }
             }
@@ -255,7 +265,28 @@ object CompanionBridge {
         val clean = CompanionProvider.normalizeAccountKey(accountKey)
         if (clean.isEmpty() || clean == activeAccountKey) return false
         activeAccountKey = clean
+        runCatching {
+            context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
+                .edit().putString("active_account", clean).apply()
+        }
         return true
+    }
+
+    fun getLastActiveAccountKey(context: Context): String {
+        if (activeAccountKey.isNotEmpty()) return activeAccountKey
+        val fromProvider = safeCall(context, CompanionProvider.METHOD_GET_ACTIVE_ACCOUNT)
+            ?.getString(CompanionProvider.KEY_ACCOUNT_ID)
+            ?.let { CompanionProvider.normalizeAccountKey(it) }
+            .orEmpty()
+        if (fromProvider.isNotEmpty()) return fromProvider
+        val fromRemote = runCatching {
+            remotePrefs?.getString(CompanionProvider.PREF_ACTIVE_ACCOUNT, null)
+        }.getOrNull()?.let { CompanionProvider.normalizeAccountKey(it) }.orEmpty()
+        if (fromRemote.isNotEmpty()) return fromRemote
+        return context.getSharedPreferences(FALLBACK_PREFS, Context.MODE_PRIVATE)
+            .getString("active_account", "")
+            ?.let { CompanionProvider.normalizeAccountKey(it) }
+            .orEmpty()
     }
 
     /**

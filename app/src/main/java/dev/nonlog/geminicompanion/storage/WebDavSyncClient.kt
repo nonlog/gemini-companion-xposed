@@ -90,23 +90,27 @@ object WebDavSyncClient {
                 local
             }
 
-            val payload = merged.toJsonString(2).toByteArray(StandardCharsets.UTF_8)
-            val putConn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "PUT"
-                doOutput = true
-                connectTimeout = 10_000
-                readTimeout = 12_000
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                if (auth != null) setRequestProperty("Authorization", auth)
-            }
-            try {
-                putConn.outputStream.use { it.write(payload) }
-                val putCode = putConn.responseCode
-                if (putCode !in 200..299) {
-                    return WebDavSyncResult(ok = false, message = "PUT failed (HTTP $putCode)")
+            // Skip redundant PUT when remote already matches merged state (e.g., fresh device pull or no-op sync)
+            val needsPut = remote == null || merged.toJsonString(0) != remote.toJsonString(0)
+            if (needsPut) {
+                val payload = merged.toJsonString(2).toByteArray(StandardCharsets.UTF_8)
+                val putConn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "PUT"
+                    doOutput = true
+                    connectTimeout = 10_000
+                    readTimeout = 12_000
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    if (auth != null) setRequestProperty("Authorization", auth)
                 }
-            } finally {
-                putConn.disconnect()
+                try {
+                    putConn.outputStream.use { it.write(payload) }
+                    val putCode = putConn.responseCode
+                    if (putCode !in 200..299) {
+                        return WebDavSyncResult(ok = false, message = "PUT failed (HTTP $putCode)")
+                    }
+                } finally {
+                    putConn.disconnect()
+                }
             }
 
             WebDavSyncResult(
